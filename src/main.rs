@@ -2898,8 +2898,65 @@ fn read_stdin_input(explicit: bool) -> StartupInput {
     }
 }
 
+const HELP: &str = "\
+simv - 轻量的 Wayland 原生看图工具
+
+用法:
+  simv [目录]            浏览目录中的图片（默认当前目录）
+  simv <图片>            打开图片，并浏览它所在的目录
+  simv <图片> <图片>...  只浏览列出的图片
+  simv -                 从标准输入读取图片数据或路径列表（换行或 NUL 分隔）
+
+选项:
+  -h, --help             显示帮助
+  -V, --version          显示版本
+  --                     之后的参数都当作路径
+
+按键:
+  ↓ → j / ↑ ← k          下一张 / 上一张
+  0 r                    重置缩放和位置
+  q Esc                  退出
+
+鼠标:
+  滚轮                   缩放图片；在侧栏上滚动列表
+  拖动 / 双击            移动图片 / 重置缩放和位置
+  拖动分隔线             调整侧栏宽度
+";
+
+/// Handle `--help`, `--version` and `--`; anything else starting with `-` is an error.
+/// A lone `-` is left alone: it means stdin.
+fn handle_options(args: &mut Vec<std::ffi::OsString>) {
+    use std::io::Write;
+    let mut i = 0;
+    while i < args.len() {
+        let text = match args[i].to_str() {
+            Some("--") => {
+                args.remove(i);
+                // Keep a file literally named "-" from being taken as stdin
+                for a in args[i..].iter_mut().filter(|a| *a == "-") {
+                    *a = "./-".into();
+                }
+                return;
+            }
+            Some("-h" | "--help") => HELP,
+            Some("-V" | "--version") => concat!("simv ", env!("CARGO_PKG_VERSION"), "\n"),
+            _ if args[i] != "-" && args[i].as_encoded_bytes().starts_with(b"-") => {
+                eprintln!("simv: 未知选项 {}\n运行 simv --help 查看用法", args[i].to_string_lossy());
+                std::process::exit(2);
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let _ = std::io::stdout().write_all(text.as_bytes());
+        std::process::exit(0);
+    }
+}
+
 fn parse_startup_input() -> StartupInput {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    handle_options(&mut args);
     if args.is_empty() {
         let is_pipe_or_file = std::fs::metadata("/proc/self/fd/0")
             .map(|m| m.file_type().is_fifo() || m.file_type().is_file())
