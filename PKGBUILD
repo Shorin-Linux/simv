@@ -1,0 +1,23 @@
+# Maintainer: shorin
+pkgname=simv
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Ultra-lightweight, Wayland-native image viewer"
+arch=('x86_64')
+license=('MIT')
+depends=('wayland' 'libxkbcommon')
+makedepends=('cargo')
+options=('!lto' '!debug')
+
+build() {
+    cd "$startdir"
+    export CARGO_TARGET_DIR="$startdir/target"
+    cargo build --release --locked
+}
+
+package() {
+    cd "$startdir"
+    install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+    install -Dm644 "$pkgname.desktop" "$pkgdir/usr/share/applications/$pkgname.desktop"
+    install -Dm644 "$pkgname.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
+}

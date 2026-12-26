@@ -1,0 +1,41 @@
+[package]
+name = "simv"
+version = "0.2.0"
+edition = "2024"
+description = "Ultra-lightweight, Wayland-native image viewer"
+
+[dependencies]
+winit = { version = "0.30", default-features = false, features = [
+    "wayland",
+    "wayland-dlopen",
+    "wayland-csd-adwaita",
+    "rwh_06",
+] }
+softbuffer = { version = "0.4", default-features = false, features = [
+    "wayland",
+    "wayland-dlopen",
+] }
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "gif",
+    "bmp",
+    "tiff",
+    "ico",
+    "qoi",
+    "pnm",
+    "tga",
+    "dds",
+    "hdr",
+    "exr",
+    "ff",
+] }
+ab_glyph = "0.2"
+memmap2 = "0.9"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
