@@ -6,6 +6,10 @@ pkgdesc="Ultra-lightweight, Wayland-native image viewer"
 arch=('x86_64')
 license=('MIT')
 depends=('wayland' 'libxkbcommon')
+optdepends=('libjpeg-turbo: fast JPEG decoding'
+            'libwebp: fast WebP decoding'
+            'librsvg: SVG support'
+            'imagemagick: TIFF, TGA, DDS, HDR, EXR, farbfeld, AVIF, HEIC, JXL, RAW and PSD support')
 makedepends=('cargo')
 options=('!lto' '!debug')
 

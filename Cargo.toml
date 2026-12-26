@@ -21,21 +21,15 @@ image = { version = "0.25", default-features = false, features = [
     "webp",
     "gif",
     "bmp",
-    "tiff",
     "ico",
     "qoi",
     "pnm",
-    "tga",
-    "dds",
-    "hdr",
-    "exr",
-    "ff",
 ] }
 ab_glyph = "0.2"
 memmap2 = "0.9"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true

@@ -35,6 +35,10 @@ const MAX_SIDEBAR_W: u32 = 360;
 const THUMB_MAX_DIM: u32 = 144;
 const THUMB_CACHE_LIMIT: usize = 64;
 const FULL_CACHE_LIMIT: usize = 5;
+/// Byte budget for decoded images (mipmaps included); the displayed image is always kept.
+const FULL_CACHE_BYTES: usize = 256 << 20;
+/// Larger images are not preloaded, so the current one and both neighbors fit the budget.
+const PRELOAD_MAX_BYTES: usize = FULL_CACHE_BYTES / 3;
 const ITEM_PADDING: i32 = 8;
 const ITEM_GAP: i32 = 6;
 const THUMB_H: i32 = 96;
@@ -395,6 +399,10 @@ impl DecodedImage {
         &self.levels[0]
     }
 
+    fn bytes(&self) -> usize {
+        self.levels.iter().map(|l| l.pixels.len() * 4).sum()
+    }
+
     /// Pick the coarsest mipmap level that is still >= target dimensions.
     fn pick_level(&self, target_w: i32, target_h: i32) -> &PixelBuf {
         let tw = target_w.max(1) as u32;
@@ -704,7 +712,8 @@ struct FullReq {
 struct FullResp {
     session: u64,
     index: usize,
-    result: Result<Arc<DecodedImage>, String>,
+    /// None: preload skipped because the image is too large
+    result: Option<Result<Arc<DecodedImage>, String>>,
 }
 
 struct ThumbReq {
@@ -763,6 +772,14 @@ impl<T> WorkQueue<T> {
     fn clear(&self) {
         let mut q = self.items.lock().unwrap();
         q.clear();
+    }
+
+    /// Remove and return every queued item matching `pred`.
+    fn take_if(&self, pred: impl Fn(&T) -> bool) -> Vec<T> {
+        let mut q = self.items.lock().unwrap();
+        let (taken, kept) = q.drain(..).partition::<Vec<T>, _>(pred);
+        q.extend(kept);
+        taken
     }
 
     fn pop_blocking(&self) -> Option<T> {
@@ -1120,7 +1137,11 @@ impl SimvApp {
             let p = proxy.clone();
             thread::spawn(move || {
                 while let Some(req) = q.pop_blocking() {
-                    let result = decode_full(&req.path, req.bg).map(Arc::new);
+                    let result = if !req.high_priority && too_big_to_preload(&req.path) {
+                        None
+                    } else {
+                        Some(decode_full(&req.path, req.bg).map(Arc::new))
+                    };
                     let _ = tx.send(FullResp {
                         session: req.session,
                         index: req.index,
@@ -1304,7 +1325,18 @@ impl SimvApp {
         self.pan_x = 0.0;
         self.pan_y = 0.0;
 
+        // Forget queued work for images we have moved past. The target is dropped too if it is
+        // still waiting as a preload, so it gets re-queued at the front below.
+        let len = self.files.len();
+        let (next, prev) = ((idx + 1) % len, (idx + len - 1) % len);
+        for req in self.full_queue.take_if(|r| r.index != next && r.index != prev) {
+            self.full_pending.remove(&req.index);
+        }
+
         if let Some(cached) = self.full_cache.get(&idx) {
+            // Mark as most recently used
+            self.full_order.retain(|&i| i != idx);
+            self.full_order.push_back(idx);
             // Instant 0ms hit from preload cache!
             self.loading = false;
             match cached {
@@ -1336,6 +1368,28 @@ impl SimvApp {
         }
     }
 
+    /// Insert into the full-image cache, evicting the oldest entries (never the selected one)
+    /// until both the count and byte limits hold. A preload that still cannot fit is dropped.
+    fn cache_full(&mut self, idx: usize, result: Result<Arc<DecodedImage>, String>) {
+        let size = |r: &Result<Arc<DecodedImage>, String>| r.as_ref().map_or(0, |i| i.bytes());
+        self.full_cache.remove(&idx);
+        self.full_order.retain(|&i| i != idx);
+        let mut total = size(&result) + self.full_cache.values().map(size).sum::<usize>();
+        while self.full_order.len() >= FULL_CACHE_LIMIT || total > FULL_CACHE_BYTES {
+            let Some(pos) = self.full_order.iter().position(|&i| self.selected != Some(i)) else {
+                break;
+            };
+            if let Some(old) = self.full_order.remove(pos).and_then(|i| self.full_cache.remove(&i)) {
+                total -= size(&old);
+            }
+        }
+        if total > FULL_CACHE_BYTES && self.selected != Some(idx) {
+            return;
+        }
+        self.full_order.push_back(idx);
+        self.full_cache.insert(idx, result);
+    }
+
     fn poll_workers(&mut self) -> bool {
         let mut changed = false;
         while let Ok(resp) = self.full_rx.try_recv() {
@@ -1343,23 +1397,16 @@ impl SimvApp {
                 continue;
             }
             self.full_pending.remove(&resp.index);
-            if !self.full_cache.contains_key(&resp.index) {
-                let mut guard = self.full_order.len();
-                while self.full_order.len() >= FULL_CACHE_LIMIT && guard > 0 {
-                    guard -= 1;
-                    if let Some(evict) = self.full_order.pop_front() {
-                        if self.selected == Some(evict) {
-                            self.full_order.push_back(evict);
-                            continue;
-                        }
-                        self.full_cache.remove(&evict);
-                    }
+            let Some(result) = resp.result else {
+                // Selected while its preload was being skipped: decode it for real
+                if self.selected == Some(resp.index) {
+                    self.enqueue_full(resp.index, true);
                 }
-                self.full_order.push_back(resp.index);
-            }
+                continue;
+            };
             if self.selected == Some(resp.index) {
                 self.loading = false;
-                match &resp.result {
+                match &result {
                     Ok(img) => {
                         self.current_img = Some(img.clone());
                         self.load_error = None;
@@ -1372,7 +1419,7 @@ impl SimvApp {
                 self.preload_neighbors(resp.index);
                 changed = true;
             }
-            if let Ok(img) = &resp.result {
+            if let Ok(img) = &result {
                 if !self.thumbs.contains_key(&resp.index) {
                     let thumb = img.levels.last().unwrap().make_thumb(self.theme.bg_card);
                     if let Some(p) = self.files.get(resp.index) {
@@ -1390,7 +1437,7 @@ impl SimvApp {
                     changed = true;
                 }
             }
-            self.full_cache.insert(resp.index, resp.result);
+            self.cache_full(resp.index, result);
         }
 
         while let Ok(resp) = self.thumb_rx.try_recv() {
@@ -2031,16 +2078,99 @@ fn fit_rect_centered_i32(bounds: Rect, cw: u32, ch: u32) -> Rect {
     }
 }
 
-#[derive(Clone, Copy)]
-struct XTap {
-    ix: usize,
-    ix1: usize,
-    wx: u32,
-    iwx: u32,
+const RB_MASK: u32 = 0x00FF_00FF;
+const G_MASK: u32 = 0x0000_FF00;
+
+/// Blend two packed 0x00RRGGBB pixels; `w` is the weight of `b` in 0..=256.
+#[inline(always)]
+fn lerp_px(a: u32, b: u32, w: u32) -> u32 {
+    let iw = 256 - w;
+    let rb = (((a & RB_MASK) * iw + (b & RB_MASK) * w) >> 8) & RB_MASK;
+    let g = (((a & G_MASK) * iw + (b & G_MASK) * w) >> 8) & G_MASK;
+    rb | g
 }
 
-/// High-speed blitter: precomputes horizontal sample table once, uses SWAR packed
-/// bilinear interpolation, and parallelizes across CPU cores for large regions.
+/// Horizontally resample one source row. `ix[n]` is the left tap, `wx[n]` the right tap's weight.
+fn hscale_row(src: &[u32], ix: &[u32], wx: &[u32], out: &mut [u32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && src.len() <= i32::MAX as usize {
+        // SAFETY: AVX2 was just detected; the callee clamps every index to `src`.
+        unsafe { hscale_row_avx2(src, ix, wx, out) };
+        return;
+    }
+    hscale_row_scalar(src, ix, wx, out);
+}
+
+fn hscale_row_scalar(src: &[u32], ix: &[u32], wx: &[u32], out: &mut [u32]) {
+    let last = src.len() - 1;
+    for ((o, &i), &w) in out.iter_mut().zip(ix).zip(wx) {
+        let i = (i as usize).min(last);
+        *o = lerp_px(src[i], src[(i + 1).min(last)], w);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hscale_row_avx2(src: &[u32], ix: &[u32], wx: &[u32], out: &mut [u32]) {
+    use std::arch::x86_64::*;
+    assert!(!src.is_empty() && ix.len() == out.len() && wx.len() == out.len());
+    let n = out.len() / 8 * 8;
+    // SAFETY: loads/stores stay below `n`, and gather indices are clamped to `src.len() - 1`.
+    unsafe {
+        let rb_mask = _mm256_set1_epi32(RB_MASK as i32);
+        let g_mask = _mm256_set1_epi32(G_MASK as i32);
+        let full = _mm256_set1_epi32(256);
+        let one = _mm256_set1_epi32(1);
+        let last = _mm256_set1_epi32((src.len() - 1) as i32);
+        let base = src.as_ptr() as *const i32;
+        for d in (0..n).step_by(8) {
+            let i0 = _mm256_min_epu32(_mm256_loadu_si256(ix.as_ptr().add(d) as *const __m256i), last);
+            let i1 = _mm256_min_epu32(_mm256_add_epi32(i0, one), last);
+            let w = _mm256_loadu_si256(wx.as_ptr().add(d) as *const __m256i);
+            let iw = _mm256_sub_epi32(full, w);
+            let a = _mm256_i32gather_epi32::<4>(base, i0);
+            let b = _mm256_i32gather_epi32::<4>(base, i1);
+            let blend = |mask: __m256i| {
+                let x = _mm256_mullo_epi32(_mm256_and_si256(a, mask), iw);
+                let y = _mm256_mullo_epi32(_mm256_and_si256(b, mask), w);
+                _mm256_and_si256(_mm256_srli_epi32::<8>(_mm256_add_epi32(x, y)), mask)
+            };
+            let px = _mm256_or_si256(blend(rb_mask), blend(g_mask));
+            _mm256_storeu_si256(out.as_mut_ptr().add(d) as *mut __m256i, px);
+        }
+    }
+    hscale_row_scalar(src, &ix[n..], &wx[n..], &mut out[n..]);
+}
+
+/// Split full-width rows across threads, but only when the region is big enough
+/// (> 2 MP) to pay for spawning them; ordinary windows render on the calling thread.
+fn for_each_band(
+    region: &mut [u32],
+    row_len: usize,
+    vis_w: usize,
+    y0: i32,
+    draw: impl Fn(&mut [u32], i32) + Sync,
+) {
+    let rows = region.len() / row_len;
+    let mut threads = (rows * vis_w / 1_000_000).clamp(1, 4);
+    if threads > 1 {
+        threads = threads.min(thread::available_parallelism().map_or(1, |n| n.get()));
+    }
+    if threads == 1 {
+        draw(region, y0);
+        return;
+    }
+    let per = rows.div_ceil(threads);
+    let draw = &draw;
+    thread::scope(|s| {
+        for (ci, chunk) in region.chunks_mut(per * row_len).enumerate() {
+            s.spawn(move || draw(chunk, y0 + (ci * per) as i32));
+        }
+    });
+}
+
+/// High-speed blitter: resamples each source row horizontally once (AVX2 when available),
+/// reuses it for every output row that needs it, then blends vertically.
 fn blit_scaled_fast(
     buf: &mut [u32],
     bw: i32,
@@ -2066,7 +2196,6 @@ fn blit_scaled_fast(
     let scale_x = src.width as f32 / dst.w as f32;
     let scale_y = src.height as f32 / dst.h as f32;
     let vis_w = (x1 - x0) as usize;
-    let vis_h = (y1 - y0) as usize;
     let bw_usize = bw as usize;
     let x0_usize = x0 as usize;
 
@@ -2089,95 +2218,69 @@ fn blit_scaled_fast(
             }
         };
 
-        let start_off = (y0 as usize) * bw_usize;
-        let end_off = (y1 as usize) * bw_usize;
-        let region = &mut buf[start_off..end_off];
-        if vis_h >= 256 && vis_w >= 256 {
-            let threads = thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 8))
-                .unwrap_or(4);
-            let rows_per_chunk = (vis_h + threads - 1) / threads;
-            thread::scope(|s| {
-                for (ci, chunk) in region.chunks_mut(rows_per_chunk * bw_usize).enumerate() {
-                    let r_start = y0 + (ci * rows_per_chunk) as i32;
-                    s.spawn(move || draw_rows(chunk, r_start));
-                }
-            });
-        } else {
-            draw_rows(region, y0);
-        }
+        let region = &mut buf[y0 as usize * bw_usize..y1 as usize * bw_usize];
+        for_each_band(region, bw_usize, vis_w, y0, draw_rows);
         return;
     }
 
     let max_sx = sw - 1;
     let max_sy = sh - 1;
-    let mut x_taps = Vec::with_capacity(vis_w);
+    let mut ix = Vec::with_capacity(vis_w);
+    let mut wx = Vec::with_capacity(vis_w);
     for dx in x0..x1 {
         let fx = ((dx - dst.x) as f32 + 0.5) * scale_x - 0.5;
-        let ix = (fx.floor() as i32).clamp(0, max_sx);
-        let ix1 = (ix + 1).min(max_sx);
-        let wx = ((fx - ix as f32).clamp(0.0, 1.0) * 256.0) as u32;
-        x_taps.push(XTap {
-            ix: ix as usize,
-            ix1: ix1 as usize,
-            wx,
-            iwx: 256 - wx,
-        });
+        let i = (fx.floor() as i32).clamp(0, max_sx);
+        ix.push(i as u32);
+        wx.push(((fx - i as f32).clamp(0.0, 1.0) * 256.0) as u32);
     }
 
     let draw_rows_bilinear = |dst_slice: &mut [u32], row_start: i32| {
         let sw_u = sw as usize;
+        let hscale = |sy: usize, out: &mut [u32]| {
+            hscale_row(&src.pixels[sy * sw_u..(sy + 1) * sw_u], &ix, &wx, out)
+        };
+        // The two most recent horizontally scaled source rows, and which rows they are
+        let (mut top, mut bot) = (vec![0u32; vis_w], vec![0u32; vis_w]);
+        let (mut top_y, mut bot_y) = (usize::MAX, usize::MAX);
         for (local_y, dst_row) in dst_slice.chunks_exact_mut(bw_usize).enumerate() {
             let dy = row_start + local_y as i32;
             let fy = ((dy - dst.y) as f32 + 0.5) * scale_y - 0.5;
             let iy = (fy.floor() as i32).clamp(0, max_sy);
-            let iy1 = (iy + 1).min(max_sy);
             let wy = ((fy - iy as f32).clamp(0.0, 1.0) * 256.0) as u32;
-            let iwy = 256 - wy;
+            let (iy, iy1) = (iy as usize, (iy + 1).min(max_sy) as usize);
 
-            let s_row0 = &src.pixels[iy as usize * sw_u..(iy as usize + 1) * sw_u];
-            let s_row1 = &src.pixels[iy1 as usize * sw_u..(iy1 as usize + 1) * sw_u];
+            if top_y != iy {
+                if bot_y == iy {
+                    std::mem::swap(&mut top, &mut bot);
+                    std::mem::swap(&mut top_y, &mut bot_y);
+                } else {
+                    hscale(iy, &mut top);
+                    top_y = iy;
+                }
+            }
+            if bot_y != iy1 {
+                hscale(iy1, &mut bot);
+                bot_y = iy1;
+            }
             let out = &mut dst_row[x0_usize..x0_usize + vis_w];
-
-            for (o, tap) in out.iter_mut().zip(x_taps.iter()) {
-                let p00 = s_row0[tap.ix];
-                let p10 = s_row0[tap.ix1];
-                let p01 = s_row1[tap.ix];
-                let p11 = s_row1[tap.ix1];
-
-                // Horizontal blend (SWAR: R and B together, G separately)
-                let rb0 = ((p00 & 0x00FF_00FF) * tap.iwx + (p10 & 0x00FF_00FF) * tap.wx) >> 8;
-                let g0 = (((p00 & 0x0000_FF00) * tap.iwx + (p10 & 0x0000_FF00) * tap.wx) >> 8)
-                    & 0x0000_FF00;
-                let rb1 = ((p01 & 0x00FF_00FF) * tap.iwx + (p11 & 0x00FF_00FF) * tap.wx) >> 8;
-                let g1 = (((p01 & 0x0000_FF00) * tap.iwx + (p11 & 0x0000_FF00) * tap.wx) >> 8)
-                    & 0x0000_FF00;
-
-                // Vertical blend
-                let rb = (((rb0 & 0x00FF_00FF) * iwy + (rb1 & 0x00FF_00FF) * wy) >> 8) & 0x00FF_00FF;
-                let g = ((g0 * iwy + g1 * wy) >> 8) & 0x0000_FF00;
-                *o = rb | g;
+            for ((o, &a), &b) in out.iter_mut().zip(&top).zip(&bot) {
+                *o = lerp_px(a, b, wy);
             }
         }
     };
 
-    let start_off = (y0 as usize) * bw_usize;
-    let end_off = (y1 as usize) * bw_usize;
-    let region = &mut buf[start_off..end_off];
-    if vis_h >= 256 && vis_w >= 256 {
-        let threads = thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8))
-            .unwrap_or(4);
-        let rows_per_chunk = (vis_h + threads - 1) / threads;
-        thread::scope(|s| {
-            for (ci, chunk) in region.chunks_mut(rows_per_chunk * bw_usize).enumerate() {
-                let r_start = y0 + (ci * rows_per_chunk) as i32;
-                s.spawn(move || draw_rows_bilinear(chunk, r_start));
-            }
-        });
-    } else {
-        draw_rows_bilinear(region, y0);
-    }
+    let region = &mut buf[y0 as usize * bw_usize..y1 as usize * bw_usize];
+    for_each_band(region, bw_usize, vis_w, y0, draw_rows_bilinear);
+}
+
+/// Header-only size check. Formats we cannot probe are preloaded as usual.
+fn too_big_to_preload(path: &Path) -> bool {
+    image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .ok()
+        .and_then(|r| r.into_dimensions().ok())
+        // 4 bytes per pixel, plus a third for the mipmap chain
+        .is_some_and(|(w, h)| w as u64 * h as u64 * 16 / 3 > PRELOAD_MAX_BYTES as u64)
 }
 
 fn decode_full(path: &Path, bg: (u8, u8, u8)) -> Result<DecodedImage, String> {
@@ -2936,3 +3039,43 @@ use std::os::unix::fs::FileTypeExt;
 const MAX_THUMB_QUEUE: usize = 48;
 const MAX_GLYPH_CACHE: usize = 2048;
 const MAX_IMAGE_PIXELS: usize = 134_217_728; // 128 MP (~512 MB), prevents OOM on malformed headers
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(n: usize) -> Vec<u32> {
+        let mut z = 1u32;
+        (0..n)
+            .map(|_| {
+                z ^= z << 13;
+                z ^= z >> 17;
+                z ^= z << 5;
+                z & 0x00FF_FFFF
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hscale_matches_scalar() {
+        for (sw, dw) in [(1, 9), (7, 31), (100, 37), (333, 1000)] {
+            let src = noise(sw);
+            let ix: Vec<u32> = (0..dw).map(|d| (d * sw / dw) as u32).collect();
+            let wx: Vec<u32> = (0..dw).map(|d| (d * 37 % 257) as u32).collect();
+            let (mut a, mut b) = (vec![0; dw], vec![0; dw]);
+            hscale_row(&src, &ix, &wx, &mut a);
+            hscale_row_scalar(&src, &ix, &wx, &mut b);
+            assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn take_if_removes_matches_and_keeps_order() {
+        let q = WorkQueue::new();
+        for i in 0..5 {
+            q.push_back(i);
+        }
+        assert_eq!(q.take_if(|i| i % 2 == 1), [1, 3]);
+        assert_eq!((q.pop_blocking(), q.pop_blocking(), q.pop_blocking()), (Some(0), Some(2), Some(4)));
+    }
+}
