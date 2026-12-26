@@ -1,14 +1,16 @@
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use image::{AnimationDecoder, ImageDecoder};
 use memmap2::Mmap;
 use softbuffer::{Context, Surface};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::ffi::{c_char, c_int, c_ulong, c_void};
-use std::io::{IsTerminal, Read};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,12 +18,12 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 const SUPPORTED_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "jfif", "webp", "gif", "bmp", "tif", "tiff", "ico", "qoi", "ppm", "pgm",
+    "png", "apng", "jpg", "jpeg", "jfif", "webp", "gif", "bmp", "tif", "tiff", "ico", "qoi", "ppm", "pgm",
     "pbm", "pnm", "tga", "dds", "hdr", "exr", "ff", "svg", "svgz", "avif", "heif", "heic", "hif",
     "jxl", "psd", "jp2", "j2k", "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef",
     "srw",
@@ -39,6 +41,8 @@ const FULL_CACHE_LIMIT: usize = 5;
 const FULL_CACHE_BYTES: usize = 256 << 20;
 /// Larger images are not preloaded, so the current one and both neighbors fit the budget.
 const PRELOAD_MAX_BYTES: usize = FULL_CACHE_BYTES / 3;
+/// Byte budget for decoded frames of a single animated image (prevents OOM on huge animations).
+const MAX_ANIM_BYTES: usize = 192 << 20;
 const ITEM_PADDING: i32 = 8;
 const ITEM_GAP: i32 = 6;
 const THUMB_H: i32 = 96;
@@ -78,6 +82,15 @@ struct Theme {
     bg_card_hover: u32,
     bg_card_sel: u32,
     border_sel: u32,
+    bg_dialog: u32,
+    border_dialog: u32,
+    text_dialog: (u8, u8, u8),
+    text_dialog_muted: (u8, u8, u8),
+    bg_dialog_btn: u32,
+    bg_dialog_btn_hover: u32,
+    bg_danger: u32,
+    bg_danger_hover: u32,
+    border_err: u32,
     bg_thumb_empty: u32,
     text_normal: (u8, u8, u8),
     text_sel: (u8, u8, u8),
@@ -97,11 +110,20 @@ impl Default for Theme {
             bg_card_hover: rgb(40, 40, 48),
             bg_card_sel: rgb(48, 63, 88),
             border_sel: rgb(106, 162, 245),
+            bg_dialog: rgb(28, 32, 36),
+            border_dialog: rgb(66, 71, 78),
+            text_dialog: (224, 226, 232),
+            text_dialog_muted: (150, 154, 162),
+            bg_dialog_btn: rgb(48, 52, 56),
+            bg_dialog_btn_hover: rgb(62, 66, 72),
+            bg_danger: rgb(48, 52, 56),
+            bg_danger_hover: rgb(72, 42, 46),
+            border_err: rgb(255, 138, 128),
             bg_thumb_empty: rgb(20, 20, 24),
             text_normal: (198, 198, 208),
             text_sel: (242, 246, 255),
             text_muted: (138, 138, 148),
-            text_err: (224, 112, 112),
+            text_err: (255, 138, 128),
         }
     }
 }
@@ -359,7 +381,33 @@ impl Theme {
             mix_rgb(bg_card_rgb, (0, 0, 0), 0.06)
         };
         let text_muted = mix_rgb(text_normal, bg_canvas_rgb, 0.40);
-        let text_err = get(&["error_color", "destructive_bg_color"]).unwrap_or(def.text_err);
+        let bg_dialog_rgb = get(&[
+            "dialog_bg_color",
+            "popover_bg_color",
+            "window_bg_color",
+            "theme_bg_color",
+        ])
+        .unwrap_or(bg_sidebar_rgb);
+        let text_dialog = get(&[
+            "dialog_fg_color",
+            "popover_fg_color",
+            "window_fg_color",
+            "theme_fg_color",
+        ])
+        .unwrap_or(text_sel);
+        let text_dialog_muted = mix_rgb(bg_dialog_rgb, text_dialog, 0.62);
+        let border_dialog_rgb = get(&["borders", "sidebar_border_color"])
+            .unwrap_or_else(|| mix_rgb(bg_dialog_rgb, text_dialog, 0.18));
+        let bg_dialog_btn_rgb = mix_rgb(bg_dialog_rgb, text_dialog, 0.10);
+        let bg_dialog_btn_hover_rgb = mix_rgb(bg_dialog_rgb, text_dialog, 0.17);
+        let dialog_luma = (bg_dialog_rgb.0 as u32 * 299
+            + bg_dialog_rgb.1 as u32 * 587
+            + bg_dialog_rgb.2 as u32 * 114)
+            / 1000;
+        let default_red = if dialog_luma < 128 { (255, 138, 128) } else { (179, 38, 30) };
+        let text_err = get(&["error_color", "destructive_bg_color"]).unwrap_or(default_red);
+        let bg_danger_rgb = bg_dialog_btn_rgb;
+        let bg_danger_hover_rgb = mix_rgb(bg_dialog_rgb, text_err, 0.20);
 
         Self {
             bg_canvas_rgb,
@@ -371,6 +419,15 @@ impl Theme {
             bg_card_hover: rgb_t(bg_card_hover_rgb),
             bg_card_sel: rgb_t(bg_card_sel_rgb),
             border_sel: rgb_t(accent),
+            bg_dialog: rgb_t(bg_dialog_rgb),
+            border_dialog: rgb_t(border_dialog_rgb),
+            text_dialog,
+            text_dialog_muted,
+            bg_dialog_btn: rgb_t(bg_dialog_btn_rgb),
+            bg_dialog_btn_hover: rgb_t(bg_dialog_btn_hover_rgb),
+            bg_danger: rgb_t(bg_danger_rgb),
+            bg_danger_hover: rgb_t(bg_danger_hover_rgb),
+            border_err: rgb_t(text_err),
             bg_thumb_empty: rgb_t(bg_thumb_empty_rgb),
             text_normal,
             text_sel,
@@ -390,17 +447,42 @@ struct PixelBuf {
 
 /// Decoded image plus a pre-built mipmap chain (each level is 2x smaller)
 /// so zoomed-out blitting is both razor-sharp (no aliasing) and L2-cache friendly.
+struct AnimFrame {
+    buf: PixelBuf,
+    delay: Duration,
+}
+
 struct DecodedImage {
     levels: Vec<PixelBuf>,
+    /// Non-empty (len >= 2) only for animated images (GIF, animated WebP, APNG).
+    frames: Vec<AnimFrame>,
 }
 
 impl DecodedImage {
+    fn is_animated(&self) -> bool {
+        self.frames.len() > 1
+    }
+
     fn base(&self) -> &PixelBuf {
-        &self.levels[0]
+        if !self.frames.is_empty() {
+            &self.frames[0].buf
+        } else {
+            &self.levels[0]
+        }
+    }
+
+    fn thumb_source(&self) -> &PixelBuf {
+        if !self.frames.is_empty() {
+            &self.frames[0].buf
+        } else {
+            self.levels.last().unwrap()
+        }
     }
 
     fn bytes(&self) -> usize {
-        self.levels.iter().map(|l| l.pixels.len() * 4).sum()
+        let lvl_bytes: usize = self.levels.iter().map(|l| l.pixels.len() * 4).sum();
+        let anim_bytes: usize = self.frames.iter().map(|f| f.buf.pixels.len() * 4).sum();
+        lvl_bytes + anim_bytes + self.frames.capacity() * std::mem::size_of::<AnimFrame>()
     }
 
     /// Pick the coarsest mipmap level that is still >= target dimensions.
@@ -416,6 +498,14 @@ impl DecodedImage {
             }
         }
         best
+    }
+
+    fn frame_for_draw(&self, frame_idx: usize, target_w: i32, target_h: i32) -> &PixelBuf {
+        if !self.frames.is_empty() {
+            &self.frames[frame_idx % self.frames.len()].buf
+        } else {
+            self.pick_level(target_w, target_h)
+        }
     }
 }
 
@@ -492,11 +582,12 @@ impl PixelBuf {
                 }
             }
         };
-        if total >= 500_000 {
+        // Avoid creating up to eight threads for every modest animation frame.
+        if total >= 2_000_000 {
             let threads = thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 8))
-                .unwrap_or(4);
-            let chunk_px = (total + threads - 1) / threads;
+                .map(|n| n.get().min(total / 1_000_000).min(8))
+                .unwrap_or(2);
+            let chunk_px = total.div_ceil(threads);
             thread::scope(|s| {
                 for (dst, src) in pixels
                     .chunks_mut(chunk_px)
@@ -698,7 +789,10 @@ fn build_decoded_image(base: PixelBuf) -> DecodedImage {
         let next = levels.last().unwrap().downscale_half();
         levels.push(next);
     }
-    DecodedImage { levels }
+    DecodedImage {
+        levels,
+        frames: Vec::new(),
+    }
 }
 
 struct FullReq {
@@ -732,12 +826,14 @@ struct ThumbResp {
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     WorkerReady,
+    ClipboardDone(&'static str),
 }
 
 /// LIFO / priority work queue so visible thumbnails and the currently selected image
 /// always jump to the front ahead of stale scrolled-past items.
 struct WorkQueue<T> {
     items: Mutex<VecDeque<T>>,
+    closed: AtomicBool,
     cv: Condvar,
 }
 
@@ -745,6 +841,7 @@ impl<T> WorkQueue<T> {
     fn new() -> Self {
         Self {
             items: Mutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
             cv: Condvar::new(),
         }
     }
@@ -782,11 +879,21 @@ impl<T> WorkQueue<T> {
         taken
     }
 
+    fn close(&self) {
+        let mut q = self.items.lock().unwrap();
+        self.closed.store(true, Ordering::Relaxed);
+        q.clear();
+        self.cv.notify_all();
+    }
+
     fn pop_blocking(&self) -> Option<T> {
         let mut q = self.items.lock().unwrap();
         loop {
             if let Some(item) = q.pop_front() {
                 return Some(item);
+            }
+            if self.closed.load(Ordering::Relaxed) {
+                return None;
             }
             q = self.cv.wait(q).unwrap();
         }
@@ -864,38 +971,151 @@ struct GlyphBitmap {
     alpha: Vec<u8>,
 }
 
+struct LoadedFont {
+    _mmap: Mmap,
+    ptr: (*const u8, usize),
+    index: u32,
+}
+
+impl LoadedFont {
+    fn load(path: &str, index: u32) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let mmap = unsafe { Mmap::map(&file).ok()? };
+        let slice: &[u8] = &mmap;
+        FontRef::try_from_slice_and_index(slice, index).ok()?;
+        let ptr = (slice.as_ptr(), slice.len());
+        Some(Self {
+            _mmap: mmap,
+            ptr,
+            index,
+        })
+    }
+
+    fn font_ref(&self) -> Option<FontRef<'_>> {
+        let slice = unsafe { std::slice::from_raw_parts(self.ptr.0, self.ptr.1) };
+        FontRef::try_from_slice_and_index(slice, self.index).ok()
+    }
+}
+
+fn gtk_font_family() -> Option<String> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    for rel in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+        let Ok(content) = std::fs::read_to_string(base.join(rel)) else {
+            continue;
+        };
+        for line in content.lines() {
+            let line = line.trim();
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            if k.trim() == "gtk-font-name" {
+                let raw = v.trim().trim_matches('"');
+                // Strip trailing point size (e.g. "Adwaita Sans 11" -> "Adwaita Sans")
+                let family = match raw.rsplit_once(' ') {
+                    Some((head, tail)) if tail.parse::<f32>().is_ok() => head.trim(),
+                    _ => raw,
+                };
+                if !family.is_empty() {
+                    return Some(family.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Convert CSS/GTK em pixel size to `ab_glyph::PxScale` (which scales `ascent - descent`).
+#[inline]
+fn em_to_px_scale(font: &FontRef<'_>, em_px: f32) -> PxScale {
+    let upem = font.units_per_em().unwrap_or(1000.0).max(1.0);
+    PxScale::from(em_px * (font.height_unscaled() / upem))
+}
+
+#[inline]
+fn blend_glyph_channel(fg: u8, bg: u32, a: u32) -> u8 {
+    // Gamma-2.0 linear-light blend keeps thin strokes crisp on both dark and light themes
+    let f2 = (fg as u32) * (fg as u32);
+    let b2 = bg * bg;
+    let lin = (f2 * a + b2 * (255 - a) + 127) / 255;
+    (lin as f32).sqrt().round().clamp(0.0, 255.0) as u8
+}
+
 struct FontCache {
-    _mmap: Option<Mmap>,
-    font_ptr: Option<(*const u8, usize)>,
-    glyphs: HashMap<(char, u16), GlyphBitmap>,
+    fonts: Vec<LoadedFont>,
+    glyphs: HashMap<(usize, u16, u16), GlyphBitmap>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextAlign {
+    Left,
+    Center,
+    Right,
 }
 
 impl FontCache {
     fn new() -> Self {
-        let candidates = [
-            "/usr/share/fonts/TTF/LXGWWenKaiMonoGBScreen.ttf",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        ];
-        for path in candidates {
-            if let Ok(file) = File::open(path) {
-                if let Ok(mmap) = unsafe { Mmap::map(&file) } {
-                    let slice: &[u8] = &mmap;
-                    if FontRef::try_from_slice(slice).is_ok() {
-                        let ptr = (slice.as_ptr(), slice.len());
-                        return Self {
-                            _mmap: Some(mmap),
-                            font_ptr: Some(ptr),
-                            glyphs: HashMap::new(),
-                        };
+        let mut fonts = Vec::new();
+        let mut seen: HashSet<(String, u32)> = HashSet::new();
+        fn push_font(
+            fonts: &mut Vec<LoadedFont>,
+            seen: &mut HashSet<(String, u32)>,
+            path: &str,
+            index: u32,
+        ) {
+            if fonts.len() >= 4 || !seen.insert((path.to_string(), index)) {
+                return;
+            }
+            if let Some(lf) = LoadedFont::load(path, index) {
+                fonts.push(lf);
+            }
+        }
+
+        // Build a system-matched fallback chain (GTK UI font -> CJK -> general Latin/symbols)
+        let pattern = match gtk_font_family() {
+            Some(fam) => format!("{fam}:lang=zh"),
+            None => "sans-serif:lang=zh".to_string(),
+        };
+        if let Ok(out) = Command::new("fc-match")
+            .args(["-s", "-f", "%{index}\t%{slant}\t%{weight}\t%{file}\n", &pattern])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let mut parts = line.splitn(4, '\t');
+                let idx = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
+                let slant = parts.next().and_then(|s| s.trim().parse::<i32>().ok());
+                let weight = parts.next().and_then(|s| s.trim().parse::<i32>().ok());
+                let path = parts.next().map(str::trim).filter(|s| !s.is_empty());
+                if let (Some(idx), Some(slant), Some(weight), Some(path)) = (idx, slant, weight, path) {
+                    // Keep upright regular faces only
+                    if slant == 0 && (60..=120).contains(&weight) {
+                        push_font(&mut fonts, &mut seen, path, idx);
                     }
+                }
+                if fonts.len() >= 4 {
+                    break;
                 }
             }
         }
+
+        if fonts.len() < 2 {
+            for (path, index) in [
+                ("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf", 0),
+                ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
+                ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
+                ("/usr/share/fonts/noto/NotoSans-Regular.ttf", 0),
+                ("/usr/share/fonts/TTF/DejaVuSans.ttf", 0),
+            ] {
+                push_font(&mut fonts, &mut seen, path, index);
+            }
+        }
+
         Self {
-            _mmap: None,
-            font_ptr: None,
+            fonts,
             glyphs: HashMap::new(),
         }
     }
@@ -910,52 +1130,141 @@ impl FontCache {
         px_size: f32,
         color: (u8, u8, u8),
     ) {
-        let Some((ptr, len)) = self.font_ptr else {
+        self.draw_text_aligned(buf, buf_w, buf_h, rect, text, px_size, color, TextAlign::Center);
+    }
+
+    fn draw_text_left(
+        &mut self,
+        buf: &mut [u32],
+        buf_w: i32,
+        buf_h: i32,
+        rect: Rect,
+        text: &str,
+        px_size: f32,
+        color: (u8, u8, u8),
+    ) {
+        self.draw_text_aligned(buf, buf_w, buf_h, rect, text, px_size, color, TextAlign::Left);
+    }
+
+    fn draw_text_right(
+        &mut self,
+        buf: &mut [u32],
+        buf_w: i32,
+        buf_h: i32,
+        rect: Rect,
+        text: &str,
+        px_size: f32,
+        color: (u8, u8, u8),
+    ) {
+        self.draw_text_aligned(buf, buf_w, buf_h, rect, text, px_size, color, TextAlign::Right);
+    }
+
+    fn draw_text_aligned(
+        &mut self,
+        buf: &mut [u32],
+        buf_w: i32,
+        buf_h: i32,
+        rect: Rect,
+        text: &str,
+        px_size: f32,
+        color: (u8, u8, u8),
+        align: TextAlign,
+    ) {
+        if self.fonts.is_empty() {
             return;
-        };
-        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-        let Ok(font) = FontRef::try_from_slice(slice) else {
+        }
+        let font_refs: Vec<FontRef<'_>> = self
+            .fonts
+            .iter()
+            .filter_map(|lf| lf.font_ref())
+            .collect();
+        if font_refs.is_empty() {
             return;
-        };
-        let scale = PxScale::from(px_size);
-        let scaled = font.as_scaled(scale);
-        let ascent = scaled.ascent();
-        let descent = scaled.descent();
+        }
+        let scales: Vec<PxScale> = font_refs
+            .iter()
+            .map(|f| em_to_px_scale(f, px_size))
+            .collect();
+        let primary_scaled = font_refs[0].as_scaled(scales[0]);
+        let ascent = primary_scaled.ascent();
+        let descent = primary_scaled.descent();
         let size_key = (px_size * 10.0) as u16;
 
-        let max_w = (rect.w - 6).max(8) as f32;
+        let resolve_char = |c: char| -> (usize, ab_glyph::GlyphId) {
+            for (fi, f) in font_refs.iter().enumerate() {
+                let gid = f.glyph_id(c);
+                if gid.0 != 0 {
+                    return (fi, gid);
+                }
+            }
+            (0, font_refs[0].glyph_id(c))
+        };
+
+        let pad_x = if align == TextAlign::Center { 6 } else { 0 };
+        let max_w = (rect.w - pad_x).max(8) as f32;
         let mut chars: Vec<char> = text.chars().collect();
-        let mut total_w: f32 = chars
-            .iter()
-            .map(|&c| scaled.h_advance(font.glyph_id(c)))
-            .sum();
+        let measure = |cs: &[char]| -> f32 {
+            let mut w = 0.0f32;
+            let mut prev: Option<(usize, ab_glyph::GlyphId)> = None;
+            for &c in cs {
+                let (fi, gid) = resolve_char(c);
+                let sc = font_refs[fi].as_scaled(scales[fi]);
+                if let Some((pfi, pgid)) = prev
+                    && pfi == fi
+                {
+                    w += sc.kern(pgid, gid);
+                }
+                w += sc.h_advance(gid);
+                prev = Some((fi, gid));
+            }
+            w
+        };
+        let mut total_w = measure(&chars);
 
         if total_w > max_w {
-            let ell_w = scaled.h_advance(font.glyph_id('…'));
+            let (efi, egid) = resolve_char('…');
+            let ell_w = font_refs[efi].as_scaled(scales[efi]).h_advance(egid);
             let mut acc = 0.0;
             let mut keep = 0;
+            let mut prev: Option<(usize, ab_glyph::GlyphId)> = None;
             for &c in &chars {
-                let adv = scaled.h_advance(font.glyph_id(c));
-                if acc + adv + ell_w > max_w {
+                let (fi, gid) = resolve_char(c);
+                let sc = font_refs[fi].as_scaled(scales[fi]);
+                let kern = match prev {
+                    Some((pfi, pgid)) if pfi == fi => sc.kern(pgid, gid),
+                    _ => 0.0,
+                };
+                let adv = sc.h_advance(gid);
+                if acc + kern + adv + ell_w > max_w {
                     break;
                 }
-                acc += adv;
+                acc += kern + adv;
                 keep += 1;
+                prev = Some((fi, gid));
             }
             chars.truncate(keep);
             chars.push('…');
             total_w = acc + ell_w;
         }
 
+        let mut resolved: Vec<(usize, ab_glyph::GlyphId, f32)> = Vec::with_capacity(chars.len());
+        let mut prev: Option<(usize, ab_glyph::GlyphId)> = None;
         for &c in &chars {
-            if !self.glyphs.contains_key(&(c, size_key)) {
+            let (fi, gid) = resolve_char(c);
+            let sc = font_refs[fi].as_scaled(scales[fi]);
+            let kern = match prev {
+                Some((pfi, pgid)) if pfi == fi => sc.kern(pgid, gid),
+                _ => 0.0,
+            };
+            prev = Some((fi, gid));
+            let key = (fi, gid.0, size_key);
+            if !self.glyphs.contains_key(&key) {
                 if self.glyphs.len() >= MAX_GLYPH_CACHE {
                     self.glyphs.clear();
                 }
-                let glyph_id = font.glyph_id(c);
-                let advance = scaled.h_advance(glyph_id);
-                let glyph = glyph_id.with_scale(scale);
-                let bm = if let Some(outline) = font.outline_glyph(glyph) {
+                let advance = sc.h_advance(gid);
+                let glyph = gid.with_scale(scales[fi]);
+                let bm = if let Some(outline) = font_refs[fi].outline_glyph(glyph) {
                     let bb = outline.px_bounds();
                     let w = (bb.width().ceil() as i32).max(0);
                     let h = (bb.height().ceil() as i32).max(0);
@@ -984,11 +1293,16 @@ impl FontCache {
                         alpha: Vec::new(),
                     }
                 };
-                self.glyphs.insert((c, size_key), bm);
+                self.glyphs.insert(key, bm);
             }
+            resolved.push((fi, gid, kern));
         }
 
-        let start_x = rect.x as f32 + ((rect.w as f32 - total_w) * 0.5).max(3.0);
+        let start_x = match align {
+            TextAlign::Center => rect.x as f32 + ((rect.w as f32 - total_w) * 0.5).max(3.0),
+            TextAlign::Left => rect.x as f32,
+            TextAlign::Right => rect.x as f32 + (rect.w as f32 - total_w).max(0.0),
+        };
         let baseline_y = rect.y as f32 + (rect.h as f32 + ascent + descent) * 0.5;
         let mut cursor_x = start_x;
 
@@ -997,8 +1311,9 @@ impl FontCache {
         let clip_x1 = (rect.x + rect.w).min(buf_w);
         let clip_y1 = (rect.y + rect.h).min(buf_h);
 
-        for &c in &chars {
-            let Some(bm) = self.glyphs.get(&(c, size_key)) else {
+        for (fi, gid, kern) in resolved {
+            cursor_x += kern;
+            let Some(bm) = self.glyphs.get(&(fi, gid.0, size_key)) else {
                 continue;
             };
             let gx0 = cursor_x.round() as i32 + bm.left;
@@ -1028,10 +1343,9 @@ impl FontCache {
                         let dr = (dst >> 16) & 0xFF;
                         let dg = (dst >> 8) & 0xFF;
                         let db = dst & 0xFF;
-                        let inv = 255 - a;
-                        let r = ((color.0 as u32 * a + dr * inv) / 255) as u8;
-                        let g = ((color.1 as u32 * a + dg * inv) / 255) as u8;
-                        let b = ((color.2 as u32 * a + db * inv) / 255) as u8;
+                        let r = blend_glyph_channel(color.0, dr, a);
+                        let g = blend_glyph_channel(color.1, dg, a);
+                        let b = blend_glyph_channel(color.2, db, a);
                         buf[dst_idx] = rgb(r, g, b);
                     }
                 }
@@ -1049,6 +1363,64 @@ struct Rect {
     h: i32,
 }
 
+impl Rect {
+    fn contains(&self, px: f32, py: f32) -> bool {
+        let x = px as i32;
+        let y = py as i32;
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+#[derive(Clone)]
+struct DeleteConfirm {
+    index: usize,
+    path: PathBuf,
+    name: String,
+    focus_delete: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct DeleteDialogLayout {
+    box_rect: Rect,
+    title_rect: Rect,
+    hint_rect: Rect,
+    btn_cancel: Rect,
+    btn_delete: Rect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    CopyImage,
+    CopyPath,
+    OpenSima,
+    ToggleActualSize,
+    ResetView,
+    ToggleSidebar,
+    ToggleFullscreen,
+    Trash,
+}
+
+#[derive(Clone, Copy)]
+struct ContextMenu {
+    x: f32,
+    y: f32,
+}
+
+struct MenuRow {
+    action: MenuAction,
+    label: &'static str,
+    shortcut: &'static str,
+    danger: bool,
+    rect: Rect,
+}
+
+struct ContextMenuLayout {
+    box_rect: Rect,
+    rows: Vec<MenuRow>,
+    separators: Vec<i32>,
+}
+
 struct SimvApp {
     window: Option<Arc<Window>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
@@ -1058,6 +1430,7 @@ struct SimvApp {
     scale_factor: f64,
     saved_state: SavedState,
     sidebar_w: u32,
+    show_sidebar: bool,
     theme: Theme,
     theme_mtime: Option<SystemTime>,
 
@@ -1065,13 +1438,15 @@ struct SimvApp {
     files: Vec<PathBuf>,
     selected: Option<usize>,
     session: u64,
-    stdin_temp: Option<PathBuf>,
+    stdin_temp: Option<StdinTemp>,
 
     // Full-image LRU cache (instant 0ms switch for adjacent preloaded images)
     full_cache: HashMap<usize, Result<Arc<DecodedImage>, String>>,
     full_order: VecDeque<usize>,
     full_pending: HashSet<usize>,
     current_img: Option<Arc<DecodedImage>>,
+    anim_frame: usize,
+    anim_next_at: Option<Instant>,
     load_error: Option<String>,
     loading: bool,
 
@@ -1100,6 +1475,12 @@ struct SimvApp {
     sidebar_gen: u64,
 
     fonts: FontCache,
+    delete_confirm: Option<DeleteConfirm>,
+    context_menu: Option<ContextMenu>,
+    modifiers: ModifiersState,
+    toast: Option<(String, Instant)>,
+    proxy: EventLoopProxy<UserEvent>,
+    clipboard_busy: bool,
 
     full_queue: Arc<WorkQueue<FullReq>>,
     full_rx: Receiver<FullResp>,
@@ -1115,7 +1496,7 @@ impl SimvApp {
         let (dir, files, selected, stdin_temp) = match input {
             StartupInput::Target(target) => {
                 let (dir, initial_file) = resolve_target(target);
-                let files = scan_images(&dir);
+                let files = scan_images(&dir, initial_file.as_deref());
                 let selected = initial_file
                     .as_ref()
                     .and_then(|f| files.iter().position(|p| p == f))
@@ -1130,24 +1511,27 @@ impl SimvApp {
 
         // 2-thread full-image decoder pool (selected image jumps to front; adjacent images preload)
         let full_queue = Arc::new(WorkQueue::<FullReq>::new());
-        let (full_resp_tx, full_rx) = mpsc::channel::<FullResp>();
+        let (full_resp_tx, full_rx) = mpsc::sync_channel::<FullResp>(2);
         for _ in 0..2 {
             let q = full_queue.clone();
-            let tx: Sender<FullResp> = full_resp_tx.clone();
+            let tx = full_resp_tx.clone();
             let p = proxy.clone();
             thread::spawn(move || {
                 while let Some(req) = q.pop_blocking() {
-                    let result = if !req.high_priority && too_big_to_preload(&req.path) {
-                        None
-                    } else {
-                        Some(decode_full(&req.path, req.bg).map(Arc::new))
-                    };
-                    let _ = tx.send(FullResp {
-                        session: req.session,
-                        index: req.index,
-                        result,
-                    });
-                    let _ = p.send_event(UserEvent::WorkerReady);
+                    let result = decode_full(&req.path, req.bg, !req.high_priority)
+                        .transpose()
+                        .map(|r| r.map(Arc::new));
+                    if tx
+                        .send(FullResp {
+                            session: req.session,
+                            index: req.index,
+                            result,
+                        })
+                        .is_err()
+                        || p.send_event(UserEvent::WorkerReady).is_err()
+                    {
+                        break;
+                    }
                 }
             });
         }
@@ -1157,20 +1541,25 @@ impl SimvApp {
             .map(|n| (n.get() / 2).clamp(2, 6))
             .unwrap_or(4);
         let thumb_queue = Arc::new(WorkQueue::<ThumbReq>::new());
-        let (thumb_resp_tx, thumb_rx) = mpsc::channel::<ThumbResp>();
+        let (thumb_resp_tx, thumb_rx) = mpsc::sync_channel::<ThumbResp>(MAX_THUMB_QUEUE);
         for _ in 0..thumb_workers {
             let q = thumb_queue.clone();
-            let tx: Sender<ThumbResp> = thumb_resp_tx.clone();
+            let tx = thumb_resp_tx.clone();
             let p = proxy.clone();
             thread::spawn(move || {
                 while let Some(req) = q.pop_blocking() {
                     let image = decode_thumb(&req.path, req.bg);
-                    let _ = tx.send(ThumbResp {
-                        session: req.session,
-                        index: req.index,
-                        image,
-                    });
-                    let _ = p.send_event(UserEvent::WorkerReady);
+                    if tx
+                        .send(ThumbResp {
+                            session: req.session,
+                            index: req.index,
+                            image,
+                        })
+                        .is_err()
+                        || p.send_event(UserEvent::WorkerReady).is_err()
+                    {
+                        break;
+                    }
                 }
             });
         }
@@ -1184,6 +1573,7 @@ impl SimvApp {
             win_h: saved_state.height,
             scale_factor: 1.0,
             sidebar_w: saved_state.sidebar_w,
+            show_sidebar: true,
             saved_state,
             theme,
             theme_mtime,
@@ -1196,6 +1586,8 @@ impl SimvApp {
             full_order: VecDeque::new(),
             full_pending: HashSet::new(),
             current_img: None,
+            anim_frame: 0,
+            anim_next_at: None,
             load_error: None,
             loading: false,
             zoom: 1.0,
@@ -1217,6 +1609,12 @@ impl SimvApp {
             sidebar_key: (0, 0, 0, None, None, u64::MAX),
             sidebar_gen: 0,
             fonts: FontCache::new(),
+            delete_confirm: None,
+            context_menu: None,
+            modifiers: ModifiersState::empty(),
+            toast: None,
+            proxy,
+            clipboard_busy: false,
             full_queue,
             full_rx,
             thumb_queue,
@@ -1231,6 +1629,9 @@ impl SimvApp {
     }
 
     fn sidebar_px(&self) -> i32 {
+        if !self.show_sidebar {
+            return 0;
+        }
         ((self.sidebar_w as f64) * self.scale_factor).round() as i32
     }
 
@@ -1260,9 +1661,11 @@ impl SimvApp {
     }
 
     fn open_target(&mut self, target: PathBuf) {
+        self.delete_confirm = None;
+        self.context_menu = None;
         let (dir, initial_file) = resolve_target(Some(target));
         self.dir = dir;
-        self.files = scan_images(&self.dir);
+        self.files = scan_images(&self.dir, initial_file.as_deref());
         self.session = self.session.wrapping_add(1);
         self.full_queue.clear();
         self.thumb_queue.clear();
@@ -1274,6 +1677,9 @@ impl SimvApp {
         self.thumb_pending.clear();
         self.sidebar_gen = self.sidebar_gen.wrapping_add(1);
         self.current_img = None;
+        self.loading = false;
+        self.stdin_temp = None;
+        self.reset_animation();
         self.load_error = None;
         self.scroll_y = 0.0;
         self.selected = initial_file
@@ -1349,6 +1755,7 @@ impl SimvApp {
                     self.load_error = Some(err.clone());
                 }
             }
+            self.reset_animation();
             self.preload_neighbors(idx);
         } else {
             self.loading = true;
@@ -1398,6 +1805,8 @@ impl SimvApp {
             }
             self.full_pending.remove(&resp.index);
             let Some(result) = resp.result else {
+                // A skipped preload needs a redraw so the sidebar can request a thumbnail.
+                changed = true;
                 // Selected while its preload was being skipped: decode it for real
                 if self.selected == Some(resp.index) {
                     self.enqueue_full(resp.index, true);
@@ -1416,16 +1825,23 @@ impl SimvApp {
                         self.load_error = Some(err.clone());
                     }
                 }
+                self.reset_animation();
                 self.preload_neighbors(resp.index);
                 changed = true;
             }
+            if result.is_err() {
+                changed = true;
+            }
             if let Ok(img) = &result {
-                if !self.thumbs.contains_key(&resp.index) {
-                    let thumb = img.levels.last().unwrap().make_thumb(self.theme.bg_card);
-                    if let Some(p) = self.files.get(resp.index) {
+                if !self.thumbs.contains_key(&resp.index)
+                    && !self.thumb_pending.contains(&resp.index)
+                {
+                    let thumb = img.thumb_source().make_thumb(self.theme.bg_card);
+                    if self.stdin_temp.is_none()
+                        && let Some(p) = self.files.get(resp.index)
+                    {
                         save_disk_thumb(p, self.theme.bg_card_rgb, &thumb);
                     }
-                    self.thumb_pending.remove(&resp.index);
                     if self.thumb_order.len() >= THUMB_CACHE_LIMIT {
                         if let Some(evict) = self.thumb_order.pop_front() {
                             self.thumbs.remove(&evict);
@@ -1484,6 +1900,280 @@ impl SimvApp {
         }
     }
 
+    fn reset_animation(&mut self) {
+        self.anim_frame = 0;
+        self.anim_next_at = self.current_img.as_ref().and_then(|img| {
+            if img.is_animated() {
+                Some(Instant::now() + img.frames[0].delay)
+            } else {
+                None
+            }
+        });
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_millis(1600)));
+        self.request_redraw();
+    }
+
+    fn current_path(&self) -> Option<PathBuf> {
+        self.selected.and_then(|i| self.files.get(i).cloned())
+    }
+
+    fn canvas_fit_scale(&self) -> f32 {
+        let Some(decoded) = &self.current_img else {
+            return 1.0;
+        };
+        let base_img = decoded.base();
+        let bw = self.win_w as i32;
+        let bh = self.win_h as i32;
+        let sb_w = self.sidebar_px().min(bw - 1).max(0);
+        let canvas_w = if sb_w > 0 { (bw - sb_w - 1).max(1) } else { bw.max(1) };
+        let margin = (10.0 * self.scale_factor as f32).round() as i32;
+        let fit_w = (canvas_w - margin * 2).max(1) as f32;
+        let fit_h = (bh - margin * 2).max(1) as f32;
+        (fit_w / base_img.width.max(1) as f32)
+            .min(fit_h / base_img.height.max(1) as f32)
+            .min(1.0)
+    }
+
+    fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.update_title();
+        self.request_redraw();
+    }
+
+    fn toggle_actual_size(&mut self) {
+        if self.current_img.is_none() {
+            return;
+        }
+        let fit_scale = self.canvas_fit_scale();
+        if fit_scale < 0.999 && (self.zoom - 1.0).abs() < 0.02 {
+            self.zoom = (1.0 / fit_scale).clamp(MIN_ZOOM, MAX_ZOOM);
+        } else {
+            self.zoom = 1.0;
+        }
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.update_title();
+        self.request_redraw();
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.show_sidebar = !self.show_sidebar;
+        self.dragging_divider = false;
+        self.sidebar_gen = self.sidebar_gen.wrapping_add(1);
+        self.request_redraw();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        if let Some(win) = &self.window {
+            let next = if win.fullscreen().is_some() {
+                None
+            } else {
+                Some(Fullscreen::Borderless(None))
+            };
+            win.set_fullscreen(next);
+        }
+    }
+
+    fn copy_to_clipboard(
+        &mut self,
+        mime: &'static str,
+        success: &'static str,
+        write: impl FnOnce(&mut std::process::ChildStdin) -> std::io::Result<()> + Send + 'static,
+    ) {
+        // Key repeat must not queue more encoders holding full-resolution images.
+        if self.clipboard_busy {
+            return;
+        }
+        self.clipboard_busy = true;
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let message = match pipe_to_wl_copy(mime, write) {
+                Ok(()) => success,
+                Err(_) => "复制失败",
+            };
+            let _ = proxy.send_event(UserEvent::ClipboardDone(message));
+        });
+    }
+
+    fn copy_current_image(&mut self) {
+        if self.loading {
+            self.show_toast("图片加载中");
+            return;
+        }
+        let (Some(path), Some(img)) = (self.current_path(), self.current_img.clone()) else {
+            return;
+        };
+        self.copy_to_clipboard("image/png", "已复制图片", move |out| {
+            write_clipboard_png(&path, &img, out)
+        });
+    }
+
+    fn copy_current_path(&mut self) {
+        let Some(path) = self.current_path() else {
+            return;
+        };
+        self.copy_to_clipboard("text/plain;charset=utf-8", "已复制文件路径", move |out| {
+            out.write_all(path.to_string_lossy().as_bytes())
+        });
+    }
+
+    fn open_in_sima(&mut self) {
+        let Some(path) = self.current_path() else {
+            return;
+        };
+        let Some(sima) = find_sima_binary() else {
+            self.show_toast("未找到 sima");
+            return;
+        };
+        match Command::new(sima)
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                // Dropping Child alone leaves a zombie when the editor exits.
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                self.show_toast("已用 sima 打开");
+            }
+            Err(_) => self.show_toast("启动 sima 失败"),
+        }
+    }
+
+    fn context_menu_layout(&self, menu: ContextMenu) -> ContextMenuLayout {
+        let scale = self.scale_factor as f32;
+        let bw = self.win_w as i32;
+        let bh = self.win_h as i32;
+        let pad_x = (6.0 * scale).round() as i32;
+        let pad_y = (6.0 * scale).round() as i32;
+        let row_h = (32.0 * scale).round() as i32;
+        let sep_h = (9.0 * scale).round() as i32;
+        let menu_w = (224.0 * scale).round() as i32;
+
+        let is_actual = self.canvas_fit_scale() < 0.999 && (self.zoom - 1.0).abs() >= 0.02;
+        let is_fullscreen = self
+            .window
+            .as_ref()
+            .and_then(|w| w.fullscreen())
+            .is_some();
+
+        enum Entry {
+            Item(MenuAction, &'static str, &'static str, bool),
+            Sep,
+        }
+        let entries = [
+            Entry::Item(MenuAction::CopyImage, "复制图片", "y", false),
+            Entry::Item(MenuAction::CopyPath, "复制文件路径", "", false),
+            Entry::Item(MenuAction::OpenSima, "用 sima 标注", "e", false),
+            Entry::Sep,
+            Entry::Item(
+                MenuAction::ToggleActualSize,
+                if is_actual { "适应窗口" } else { "1:1 原始大小" },
+                "1",
+                false,
+            ),
+            Entry::Item(MenuAction::ResetView, "复位视图", "r", false),
+            Entry::Item(
+                MenuAction::ToggleSidebar,
+                if self.show_sidebar { "隐藏侧边栏" } else { "显示侧边栏" },
+                "b",
+                false,
+            ),
+            Entry::Item(
+                MenuAction::ToggleFullscreen,
+                if is_fullscreen { "退出全屏" } else { "全屏" },
+                "f",
+                false,
+            ),
+            Entry::Sep,
+            Entry::Item(MenuAction::Trash, "移至回收站", "d", true),
+        ];
+
+        let content_h: i32 = entries
+            .iter()
+            .map(|e| match e {
+                Entry::Item(..) => row_h,
+                Entry::Sep => sep_h,
+            })
+            .sum();
+        let menu_h = content_h + pad_y * 2;
+        let margin = (8.0 * scale).round() as i32;
+        let max_x = (bw - menu_w - margin).max(margin);
+        let max_y = (bh - menu_h - margin).max(margin);
+        let bx = (menu.x.round() as i32).clamp(margin, max_x);
+        let by = (menu.y.round() as i32).clamp(margin, max_y);
+        let box_rect = Rect {
+            x: bx,
+            y: by,
+            w: menu_w,
+            h: menu_h,
+        };
+
+        let mut rows = Vec::with_capacity(entries.len());
+        let mut separators = Vec::new();
+        let mut y = by + pad_y;
+        for e in entries {
+            match e {
+                Entry::Item(action, label, shortcut, danger) => {
+                    rows.push(MenuRow {
+                        action,
+                        label,
+                        shortcut,
+                        danger,
+                        rect: Rect {
+                            x: bx + pad_x,
+                            y,
+                            w: (menu_w - pad_x * 2).max(20),
+                            h: row_h,
+                        },
+                    });
+                    y += row_h;
+                }
+                Entry::Sep => {
+                    separators.push(y + sep_h / 2);
+                    y += sep_h;
+                }
+            }
+        }
+        ContextMenuLayout {
+            box_rect,
+            rows,
+            separators,
+        }
+    }
+
+    fn context_menu_hover(&self, px: f32, py: f32) -> Option<MenuAction> {
+        let menu = self.context_menu?;
+        let layout = self.context_menu_layout(menu);
+        layout
+            .rows
+            .iter()
+            .find(|r| r.rect.contains(px, py))
+            .map(|r| r.action)
+    }
+
+    fn run_menu_action(&mut self, action: MenuAction) {
+        self.context_menu = None;
+        match action {
+            MenuAction::CopyImage => self.copy_current_image(),
+            MenuAction::CopyPath => self.copy_current_path(),
+            MenuAction::OpenSima => self.open_in_sima(),
+            MenuAction::ToggleActualSize => self.toggle_actual_size(),
+            MenuAction::ResetView => self.reset_view(),
+            MenuAction::ToggleSidebar => self.toggle_sidebar(),
+            MenuAction::ToggleFullscreen => self.toggle_fullscreen(),
+            MenuAction::Trash => self.prompt_delete(),
+        }
+    }
+
     fn sidebar_item_at(&self, px: f32, py: f32) -> Option<usize> {
         let sb_w = self.sidebar_px();
         if px < 0.0 || px >= sb_w as f32 {
@@ -1503,6 +2193,162 @@ impl SimvApp {
         }
     }
 
+    fn delete_dialog_layout(&self) -> DeleteDialogLayout {
+        let bw = self.win_w as i32;
+        let bh = self.win_h as i32;
+        let scale = self.scale_factor as f32;
+        let pad = (22.0 * scale).round() as i32;
+        let title_h = (28.0 * scale).round() as i32;
+        let hint_h = (22.0 * scale).round() as i32;
+        let btn_h = (36.0 * scale).round() as i32;
+        let gap_1 = (10.0 * scale).round() as i32;
+        let gap_2 = (20.0 * scale).round() as i32;
+
+        let desired_h = pad + title_h + gap_1 + hint_h + gap_2 + btn_h + pad;
+        let box_w = (440.0 * scale).round() as i32;
+        let box_w = box_w.min((bw - pad * 2).max(260)).max(260.min(bw));
+        let box_h = desired_h.min((bh - pad * 2).max(130)).max(130.min(bh));
+        let bx = (bw - box_w) / 2;
+        let by = (bh - box_h) / 2;
+        let box_rect = Rect {
+            x: bx,
+            y: by,
+            w: box_w,
+            h: box_h,
+        };
+
+        let inner_w = (box_w - pad * 2).max(40);
+        let btn_gap = (10.0 * scale).round() as i32;
+        let del_w = (116.0 * scale).round().min((inner_w as f32) * 0.55) as i32;
+        let cancel_w = (82.0 * scale).round().min((inner_w - del_w - btn_gap).max(56) as f32) as i32;
+
+        let title_rect = Rect {
+            x: bx + pad,
+            y: by + pad,
+            w: inner_w,
+            h: title_h,
+        };
+        let hint_rect = Rect {
+            x: bx + pad,
+            y: title_rect.y + title_rect.h + gap_1,
+            w: inner_w,
+            h: hint_h,
+        };
+        let btn_y = by + box_h - pad - btn_h;
+        let btn_delete = Rect {
+            x: bx + box_w - pad - del_w,
+            y: btn_y,
+            w: del_w,
+            h: btn_h,
+        };
+        let btn_cancel = Rect {
+            x: btn_delete.x - btn_gap - cancel_w,
+            y: btn_y,
+            w: cancel_w,
+            h: btn_h,
+        };
+
+        DeleteDialogLayout {
+            box_rect,
+            title_rect,
+            hint_rect,
+            btn_cancel,
+            btn_delete,
+        }
+    }
+
+    fn delete_dialog_hover(&self, px: f32, py: f32) -> Option<bool> {
+        let layout = self.delete_dialog_layout();
+        if layout.btn_cancel.contains(px, py) {
+            Some(false)
+        } else if layout.btn_delete.contains(px, py) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    fn prompt_delete(&mut self) {
+        let Some(idx) = self.selected else {
+            return;
+        };
+        let Some(path) = self.files.get(idx).cloned() else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        self.dragging_canvas = false;
+        self.dragging_divider = false;
+        self.delete_confirm = Some(DeleteConfirm {
+            index: idx,
+            path,
+            name,
+            focus_delete: true,
+            error: None,
+        });
+        self.request_redraw();
+    }
+
+    fn confirm_delete(&mut self) {
+        let Some(dlg) = self.delete_confirm.clone() else {
+            return;
+        };
+        if let Err(err) = move_to_trash(&dlg.path) {
+            if let Some(active) = &mut self.delete_confirm {
+                active.error = Some(format!("删除失败: {err}"));
+            }
+            self.request_redraw();
+            return;
+        }
+
+        self.delete_confirm = None;
+        let remove_idx = if self.files.get(dlg.index) == Some(&dlg.path) {
+            Some(dlg.index)
+        } else {
+            self.files.iter().position(|p| p == &dlg.path)
+        };
+        let Some(idx) = remove_idx else {
+            self.request_redraw();
+            return;
+        };
+
+        self.files.remove(idx);
+        self.session = self.session.wrapping_add(1);
+        self.full_queue.clear();
+        self.thumb_queue.clear();
+        self.full_pending.clear();
+        self.thumb_pending.clear();
+
+        remap_map_after_remove(&mut self.full_cache, idx);
+        remap_deque_after_remove(&mut self.full_order, idx);
+        remap_map_after_remove(&mut self.thumbs, idx);
+        remap_deque_after_remove(&mut self.thumb_order, idx);
+        self.sidebar_gen = self.sidebar_gen.wrapping_add(1);
+
+        // Never keep displaying a removed image while its replacement loads.
+        self.current_img = None;
+        self.reset_animation();
+        if self.files.is_empty() {
+            self.selected = None;
+            self.load_error = None;
+            self.loading = false;
+            self.zoom = 1.0;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            self.scroll_y = 0.0;
+        } else {
+            let next_idx = idx.min(self.files.len() - 1);
+            self.selected = Some(next_idx);
+            self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+            self.activate_image(next_idx);
+            self.ensure_selected_visible();
+        }
+        self.update_title();
+        self.request_redraw();
+    }
+
     fn render(&mut self) {
         let w = self.win_w;
         let h = self.win_h;
@@ -1511,6 +2357,25 @@ impl SimvApp {
         let sb_w = self.sidebar_px().min(bw - 1).max(0);
         let scale = self.scale_factor as f32;
         let hovered_idx = self.sidebar_item_at(self.cursor_x, self.cursor_y);
+        let delete_dialog = self.delete_confirm.clone().map(|dlg| {
+            let layout = self.delete_dialog_layout();
+            let hovered = self.delete_dialog_hover(self.cursor_x, self.cursor_y);
+            (dlg, layout, hovered)
+        });
+        let context_menu = self.context_menu.map(|menu| {
+            let layout = self.context_menu_layout(menu);
+            let hovered = layout
+                .rows
+                .iter()
+                .find(|r| r.rect.contains(self.cursor_x, self.cursor_y))
+                .map(|r| r.action);
+            (layout, hovered)
+        });
+        let toast_text = self
+            .toast
+            .as_ref()
+            .filter(|(_, exp)| Instant::now() < *exp)
+            .map(|(msg, _)| msg.clone());
 
         let (Some(win), Some(surface)) = (&self.window, &mut self.surface) else {
             return;
@@ -1529,23 +2394,34 @@ impl SimvApp {
         };
 
         let theme = self.theme;
-        fill_rect(
-            &mut buffer,
-            bw,
-            bh,
+        if sb_w > 0 {
+            fill_rect(
+                &mut buffer,
+                bw,
+                bh,
+                Rect {
+                    x: sb_w,
+                    y: 0,
+                    w: 1,
+                    h: bh,
+                },
+                theme.bg_divider,
+            );
+        }
+        let canvas = if sb_w > 0 {
             Rect {
-                x: sb_w,
+                x: sb_w + 1,
                 y: 0,
-                w: 1,
+                w: (bw - sb_w - 1).max(0),
                 h: bh,
-            },
-            theme.bg_divider,
-        );
-        let canvas = Rect {
-            x: sb_w + 1,
-            y: 0,
-            w: (bw - sb_w - 1).max(0),
-            h: bh,
+            }
+        } else {
+            Rect {
+                x: 0,
+                y: 0,
+                w: bw,
+                h: bh,
+            }
         };
         fill_rect(&mut buffer, bw, bh, canvas, theme.bg_canvas);
 
@@ -1556,13 +2432,18 @@ impl SimvApp {
         let stride = item_h + gap;
         let thumb_h = (THUMB_H as f32 * scale).round() as i32;
 
-        if !self.files.is_empty() {
+        if sb_w > 0 && !self.files.is_empty() {
             let first = ((self.scroll_y - pad as f32) / stride as f32).floor().max(0.0) as usize;
             let visible_count = (bh / stride.max(1)) as usize + 3;
             let last = (first + visible_count).min(self.files.len());
             if !self.loading {
                 for idx in first..last {
-                    if !self.thumbs.contains_key(&idx) && self.thumb_pending.insert(idx) {
+                    // The full decoder already supplies a thumbnail for this index.
+                    if self.stdin_temp.is_none()
+                        && !self.full_pending.contains(&idx)
+                        && !self.thumbs.contains_key(&idx)
+                        && self.thumb_pending.insert(idx)
+                    {
                         if let Some(evicted) = self.thumb_queue.push_front_capped(
                             ThumbReq {
                                 session: self.session,
@@ -1696,7 +2577,12 @@ impl SimvApp {
                 w: (canvas.w - margin * 2).max(1),
                 h: (canvas.h - margin * 2).max(1),
             };
-            let base = fit_rect_centered_f32(fit_bounds, base_img.width as f32, base_img.height as f32);
+            let base = fit_rect_centered_f32(
+                fit_bounds,
+                base_img.width as f32,
+                base_img.height as f32,
+                false,
+            );
             let draw_w = (base.2 * self.zoom).max(1.0);
             let draw_h = (base.3 * self.zoom).max(1.0);
             let cx = canvas.x as f32 + canvas.w as f32 * 0.5 + self.pan_x;
@@ -1707,7 +2593,7 @@ impl SimvApp {
                 w: draw_w.round() as i32,
                 h: draw_h.round() as i32,
             };
-            let mip = decoded.pick_level(dst.w, dst.h);
+            let mip = decoded.frame_for_draw(self.anim_frame, dst.w, dst.h);
             let bilinear = self.zoom < 4.0;
             blit_scaled_fast(&mut buffer, bw, bh, mip, dst, canvas, bilinear);
         } else if let Some(err) = &self.load_error {
@@ -1730,6 +2616,225 @@ impl SimvApp {
                 "加载中...",
                 14.0 * scale,
                 theme.text_muted,
+            );
+        } else if self.files.is_empty() {
+            self.fonts.draw_text_centered(
+                &mut buffer,
+                bw,
+                bh,
+                canvas,
+                "目录中没有图片",
+                14.0 * scale,
+                theme.text_muted,
+            );
+        }
+
+        if let Some((dlg, layout, hovered)) = delete_dialog {
+            darken_buf(&mut buffer, 118);
+            let card_r = 16.0 * scale;
+            let btn_r = 10.0 * scale;
+            let shadow_spread = 22.0 * scale;
+
+            draw_rounded_shadow(&mut buffer, bw, bh, layout.box_rect, card_r, shadow_spread, 0.36);
+            fill_rounded_rect(&mut buffer, bw, bh, layout.box_rect, card_r, theme.bg_dialog);
+            stroke_rounded_rect(&mut buffer, bw, bh, layout.box_rect, card_r, 1.0 * scale, theme.border_dialog);
+
+            let short_name = truncate_middle(&dlg.name, 22);
+            let title = format!("将“{short_name}”移到回收站？");
+            self.fonts.draw_text_left(
+                &mut buffer,
+                bw,
+                bh,
+                layout.title_rect,
+                &title,
+                18.0 * scale,
+                theme.text_dialog,
+            );
+
+            let (hint_text, hint_color) = match &dlg.error {
+                Some(err) => (err.as_str(), theme.text_err),
+                None => ("可以在回收站中恢复。", theme.text_dialog_muted),
+            };
+            self.fonts.draw_text_left(
+                &mut buffer,
+                bw,
+                bh,
+                layout.hint_rect,
+                hint_text,
+                14.5 * scale,
+                hint_color,
+            );
+
+            let cancel_focused = !dlg.focus_delete;
+            let cancel_hover = hovered == Some(false);
+            let cancel_bg = if cancel_hover || cancel_focused {
+                theme.bg_dialog_btn_hover
+            } else {
+                theme.bg_dialog_btn
+            };
+            fill_rounded_rect(&mut buffer, bw, bh, layout.btn_cancel, btn_r, cancel_bg);
+            if cancel_focused {
+                stroke_rounded_rect(
+                    &mut buffer,
+                    bw,
+                    bh,
+                    layout.btn_cancel,
+                    btn_r,
+                    1.5 * scale,
+                    theme.border_sel,
+                );
+            }
+            self.fonts.draw_text_centered(
+                &mut buffer,
+                bw,
+                bh,
+                layout.btn_cancel,
+                "取消",
+                14.5 * scale,
+                theme.text_dialog,
+            );
+
+            let delete_focused = dlg.focus_delete;
+            let delete_hover = hovered == Some(true);
+            let delete_bg = if delete_hover || delete_focused {
+                theme.bg_danger_hover
+            } else {
+                theme.bg_danger
+            };
+            fill_rounded_rect(&mut buffer, bw, bh, layout.btn_delete, btn_r, delete_bg);
+            if delete_focused {
+                stroke_rounded_rect(
+                    &mut buffer,
+                    bw,
+                    bh,
+                    layout.btn_delete,
+                    btn_r,
+                    1.5 * scale,
+                    theme.border_err,
+                );
+            }
+            self.fonts.draw_text_centered(
+                &mut buffer,
+                bw,
+                bh,
+                layout.btn_delete,
+                "移到回收站",
+                14.5 * scale,
+                theme.text_err,
+            );
+        }
+
+        if let Some((layout, hovered)) = context_menu {
+            let menu_r = 11.0 * scale;
+            let row_r = 7.0 * scale;
+            draw_rounded_shadow(
+                &mut buffer,
+                bw,
+                bh,
+                layout.box_rect,
+                menu_r,
+                16.0 * scale,
+                0.32,
+            );
+            fill_rounded_rect(&mut buffer, bw, bh, layout.box_rect, menu_r, theme.bg_dialog);
+            stroke_rounded_rect(
+                &mut buffer,
+                bw,
+                bh,
+                layout.box_rect,
+                menu_r,
+                1.0 * scale,
+                theme.border_dialog,
+            );
+            for sep_y in layout.separators {
+                fill_rect(
+                    &mut buffer,
+                    bw,
+                    bh,
+                    Rect {
+                        x: layout.box_rect.x + (10.0 * scale).round() as i32,
+                        y: sep_y,
+                        w: (layout.box_rect.w - (20.0 * scale).round() as i32).max(1),
+                        h: 1,
+                    },
+                    theme.border_dialog,
+                );
+            }
+            let text_pad = (10.0 * scale).round() as i32;
+            for row in &layout.rows {
+                let is_hover = hovered == Some(row.action);
+                if is_hover {
+                    let bg = if row.danger {
+                        theme.bg_danger_hover
+                    } else {
+                        theme.bg_dialog_btn_hover
+                    };
+                    fill_rounded_rect(&mut buffer, bw, bh, row.rect, row_r, bg);
+                }
+                let label_rect = Rect {
+                    x: row.rect.x + text_pad,
+                    y: row.rect.y,
+                    w: (row.rect.w - text_pad * 2).max(10),
+                    h: row.rect.h,
+                };
+                let label_color = if row.danger {
+                    theme.text_err
+                } else {
+                    theme.text_dialog
+                };
+                self.fonts.draw_text_left(
+                    &mut buffer,
+                    bw,
+                    bh,
+                    label_rect,
+                    row.label,
+                    13.5 * scale,
+                    label_color,
+                );
+                if !row.shortcut.is_empty() {
+                    self.fonts.draw_text_right(
+                        &mut buffer,
+                        bw,
+                        bh,
+                        label_rect,
+                        row.shortcut,
+                        12.0 * scale,
+                        theme.text_dialog_muted,
+                    );
+                }
+            }
+        }
+
+        if let Some(msg) = toast_text {
+            let toast_h = (34.0 * scale).round() as i32;
+            let approx_w = ((msg.chars().count() as f32 * 14.0 + 36.0) * scale).round() as i32;
+            let toast_w = approx_w.clamp((110.0 * scale).round() as i32, (canvas.w - 24).max(110));
+            let toast_rect = Rect {
+                x: canvas.x + (canvas.w - toast_w) / 2,
+                y: (bh - toast_h - (22.0 * scale).round() as i32).max(8),
+                w: toast_w,
+                h: toast_h,
+            };
+            let r = toast_h as f32 * 0.5;
+            draw_rounded_shadow(&mut buffer, bw, bh, toast_rect, r, 12.0 * scale, 0.28);
+            fill_rounded_rect(&mut buffer, bw, bh, toast_rect, r, theme.bg_dialog);
+            stroke_rounded_rect(
+                &mut buffer,
+                bw,
+                bh,
+                toast_rect,
+                r,
+                1.0 * scale,
+                theme.border_dialog,
+            );
+            self.fonts.draw_text_centered(
+                &mut buffer,
+                bw,
+                bh,
+                toast_rect,
+                &msg,
+                13.5 * scale,
+                theme.text_dialog,
             );
         }
 
@@ -1769,10 +2874,17 @@ impl ApplicationHandler<UserEvent> for SimvApp {
         self.request_redraw();
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {
-        if self.poll_workers() {
-            self.update_title();
-            self.request_redraw();
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::WorkerReady => {
+                if self.poll_workers() {
+                    self.request_redraw();
+                }
+            }
+            UserEvent::ClipboardDone(message) => {
+                self.clipboard_busy = false;
+                self.show_toast(message);
+            }
         }
     }
 
@@ -1789,13 +2901,20 @@ impl ApplicationHandler<UserEvent> for SimvApp {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale_factor = scale_factor;
+                self.sidebar_gen = self.sidebar_gen.wrapping_add(1);
+                self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
                 self.request_redraw();
             }
             WindowEvent::Resized(new_size) => {
                 self.win_w = new_size.width;
                 self.win_h = new_size.height;
+                self.context_menu = None;
                 if let Some(win) = &self.window {
-                    if !win.is_maximized() && new_size.width > 0 && new_size.height > 0 {
+                    if !win.is_maximized()
+                        && win.fullscreen().is_none()
+                        && new_size.width > 0
+                        && new_size.height > 0
+                    {
                         let logical: LogicalSize<u32> = new_size.to_logical(self.scale_factor);
                         self.saved_state.width = logical.width;
                         self.saved_state.height = logical.height;
@@ -1807,6 +2926,14 @@ impl ApplicationHandler<UserEvent> for SimvApp {
             WindowEvent::DroppedFile(path) => {
                 self.open_target(path);
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
+            WindowEvent::Focused(false) => {
+                if self.context_menu.take().is_some() {
+                    self.request_redraw();
+                }
+            }
             WindowEvent::Focused(true) => {
                 let mtime = gtk_css_mtime();
                 if mtime != self.theme_mtime {
@@ -1817,6 +2944,40 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.delete_confirm.is_some() {
+                    let prev_hover = self.delete_dialog_hover(self.cursor_x, self.cursor_y);
+                    self.cursor_x = position.x as f32;
+                    self.cursor_y = position.y as f32;
+                    let cur_hover = self.delete_dialog_hover(self.cursor_x, self.cursor_y);
+                    if let Some(win) = &self.window {
+                        win.set_cursor(if cur_hover.is_some() {
+                            CursorIcon::Pointer
+                        } else {
+                            CursorIcon::Default
+                        });
+                    }
+                    if cur_hover != prev_hover {
+                        self.request_redraw();
+                    }
+                    return;
+                }
+                if self.context_menu.is_some() {
+                    let prev_hover = self.context_menu_hover(self.cursor_x, self.cursor_y);
+                    self.cursor_x = position.x as f32;
+                    self.cursor_y = position.y as f32;
+                    let cur_hover = self.context_menu_hover(self.cursor_x, self.cursor_y);
+                    if let Some(win) = &self.window {
+                        win.set_cursor(if cur_hover.is_some() {
+                            CursorIcon::Pointer
+                        } else {
+                            CursorIcon::Default
+                        });
+                    }
+                    if cur_hover != prev_hover {
+                        self.request_redraw();
+                    }
+                    return;
+                }
                 let prev_hover = self.sidebar_item_at(self.cursor_x, self.cursor_y);
                 self.cursor_x = position.x as f32;
                 self.cursor_y = position.y as f32;
@@ -1840,7 +3001,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
 
                 let sb_w = self.sidebar_px() as f32;
                 if let Some(win) = &self.window {
-                    if (self.cursor_x - sb_w).abs() <= 4.0 * self.scale_factor as f32 {
+                    if sb_w > 0.0 && (self.cursor_x - sb_w).abs() <= 4.0 * self.scale_factor as f32 {
                         win.set_cursor(CursorIcon::EwResize);
                     } else if self.cursor_x > sb_w && self.current_img.is_some() {
                         win.set_cursor(CursorIcon::Grab);
@@ -1856,14 +3017,61 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 }
             }
             WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if self.delete_confirm.is_some() {
+                    return;
+                }
+                if let Some(idx) = self.sidebar_item_at(self.cursor_x, self.cursor_y) {
+                    self.select(idx);
+                }
+                self.context_menu = Some(ContextMenu {
+                    x: self.cursor_x,
+                    y: self.cursor_y,
+                });
+                if let Some(win) = &self.window {
+                    win.set_cursor(CursorIcon::Default);
+                }
+                self.request_redraw();
+            }
+            WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
             } => {
+                if self.delete_confirm.is_some() {
+                    if state == ElementState::Pressed {
+                        let layout = self.delete_dialog_layout();
+                        if layout.btn_delete.contains(self.cursor_x, self.cursor_y) {
+                            self.confirm_delete();
+                        } else if layout.btn_cancel.contains(self.cursor_x, self.cursor_y)
+                            || !layout.box_rect.contains(self.cursor_x, self.cursor_y)
+                        {
+                            self.delete_confirm = None;
+                            self.request_redraw();
+                        }
+                    }
+                    return;
+                }
+                if self.context_menu.is_some() {
+                    if state == ElementState::Pressed {
+                        if let Some(action) = self.context_menu_hover(self.cursor_x, self.cursor_y) {
+                            self.run_menu_action(action);
+                        } else {
+                            self.context_menu = None;
+                            self.request_redraw();
+                        }
+                    }
+                    return;
+                }
                 let sb_w = self.sidebar_px() as f32;
                 match state {
                     ElementState::Pressed => {
-                        if (self.cursor_x - sb_w).abs() <= 4.0 * self.scale_factor as f32 {
+                        if sb_w > 0.0
+                            && (self.cursor_x - sb_w).abs() <= 4.0 * self.scale_factor as f32
+                        {
                             self.dragging_divider = true;
                         } else if self.cursor_x < sb_w {
                             if let Some(idx) = self.sidebar_item_at(self.cursor_x, self.cursor_y) {
@@ -1915,6 +3123,12 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.delete_confirm.is_some() {
+                    return;
+                }
+                if self.context_menu.take().is_some() {
+                    self.request_redraw();
+                }
                 let scroll_y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 48.0,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
@@ -1947,8 +3161,60 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if self.delete_confirm.is_some() {
+                    match event.logical_key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.delete_confirm = None;
+                            self.request_redraw();
+                        }
+                        Key::Character(ref s)
+                            if s.eq_ignore_ascii_case("n") || s.eq_ignore_ascii_case("q") =>
+                        {
+                            self.delete_confirm = None;
+                            self.request_redraw();
+                        }
+                        Key::Named(
+                            NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::Tab,
+                        ) => {
+                            if let Some(dlg) = &mut self.delete_confirm {
+                                dlg.focus_delete = !dlg.focus_delete;
+                            }
+                            self.request_redraw();
+                        }
+                        Key::Character(ref s)
+                            if s.eq_ignore_ascii_case("h") || s.eq_ignore_ascii_case("l") =>
+                        {
+                            if let Some(dlg) = &mut self.delete_confirm {
+                                dlg.focus_delete = !dlg.focus_delete;
+                            }
+                            self.request_redraw();
+                        }
+                        Key::Character(ref s) if s.eq_ignore_ascii_case("y") => {
+                            self.confirm_delete();
+                        }
+                        Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                            let do_delete = self
+                                .delete_confirm
+                                .as_ref()
+                                .map(|d| d.focus_delete)
+                                .unwrap_or(false);
+                            if do_delete {
+                                self.confirm_delete();
+                            } else {
+                                self.delete_confirm = None;
+                                self.request_redraw();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 match event.logical_key {
                     Key::Named(NamedKey::Escape) => {
+                        if self.context_menu.take().is_some() {
+                            self.request_redraw();
+                            return;
+                        }
                         save_state(&self.saved_state);
                         event_loop.exit();
                     }
@@ -1956,12 +3222,35 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                         save_state(&self.saved_state);
                         event_loop.exit();
                     }
+                    Key::Character(ref s)
+                        if self.modifiers.control_key() && s.eq_ignore_ascii_case("c") =>
+                    {
+                        self.context_menu = None;
+                        self.copy_current_image();
+                    }
+                    Key::Character(ref s) if s.eq_ignore_ascii_case("y") => {
+                        self.context_menu = None;
+                        self.copy_current_image();
+                    }
+                    Key::Character(ref s) if s.eq_ignore_ascii_case("e") => {
+                        self.context_menu = None;
+                        self.open_in_sima();
+                    }
+                    Key::Character(ref s) if s == "1" => {
+                        self.context_menu = None;
+                        self.toggle_actual_size();
+                    }
+                    Key::Character(ref s) if s.eq_ignore_ascii_case("b") => {
+                        self.context_menu = None;
+                        self.toggle_sidebar();
+                    }
+                    Key::Character(ref s) if s.eq_ignore_ascii_case("f") => {
+                        self.context_menu = None;
+                        self.toggle_fullscreen();
+                    }
                     Key::Character(ref s) if s == "0" || s.eq_ignore_ascii_case("r") => {
-                        self.zoom = 1.0;
-                        self.pan_x = 0.0;
-                        self.pan_y = 0.0;
-                        self.update_title();
-                        self.request_redraw();
+                        self.context_menu = None;
+                        self.reset_view();
                     }
                     Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => {
                         if !self.files.is_empty() {
@@ -1995,6 +3284,12 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                             self.select(idx);
                         }
                     }
+                    Key::Character(ref s) if s.eq_ignore_ascii_case("d") => {
+                        self.prompt_delete();
+                    }
+                    Key::Named(NamedKey::Delete) => {
+                        self.prompt_delete();
+                    }
                     _ => {}
                 }
             }
@@ -2005,6 +3300,145 @@ impl ApplicationHandler<UserEvent> for SimvApp {
             _ => {}
         }
     }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut wake_at: Option<Instant> = None;
+        let mut need_redraw = false;
+
+        if let Some((_, exp)) = self.toast {
+            if now >= exp {
+                self.toast = None;
+                need_redraw = true;
+            } else {
+                wake_at = Some(exp);
+            }
+        }
+
+        if let Some(img) = self
+            .current_img
+            .as_ref()
+            .filter(|i| !self.loading && i.is_animated())
+        {
+            let mut next_at = self
+                .anim_next_at
+                .unwrap_or_else(|| now + img.frames[0].delay);
+            if now >= next_at {
+                let mut steps = 0;
+                while now >= next_at && steps < img.frames.len() {
+                    self.anim_frame = (self.anim_frame + 1) % img.frames.len();
+                    next_at += img.frames[self.anim_frame].delay;
+                    need_redraw = true;
+                    steps += 1;
+                }
+                if now >= next_at {
+                    next_at = now + img.frames[self.anim_frame].delay;
+                }
+            }
+            self.anim_next_at = Some(next_at);
+            wake_at = Some(match wake_at {
+                Some(w) => w.min(next_at),
+                None => next_at,
+            });
+        } else {
+            self.anim_next_at = None;
+        }
+
+        if need_redraw {
+            self.request_redraw();
+        }
+        if let Some(t) = wake_at {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(t));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}
+
+fn write_clipboard_png(
+    path: &Path,
+    decoded: &DecodedImage,
+    out: &mut impl Write,
+) -> std::io::Result<()> {
+    // Preserve the original PNG (including transparency) without buffering a second copy.
+    if let Ok(file) = File::open(path) {
+        let mut input = BufReader::new(file);
+        if input.fill_buf()?.starts_with(b"\x89PNG\r\n\x1a\n") && !has_png_actl_chunk(&mut input) {
+            input.rewind()?;
+            std::io::copy(&mut input, out)?;
+            return Ok(());
+        }
+    }
+    let buf = decoded.base();
+    let mut rgb_bytes = Vec::with_capacity(buf.pixels.len() * 3);
+    for &px in &buf.pixels {
+        rgb_bytes.push(((px >> 16) & 0xFF) as u8);
+        rgb_bytes.push(((px >> 8) & 0xFF) as u8);
+        rgb_bytes.push((px & 0xFF) as u8);
+    }
+    let enc = image::codecs::png::PngEncoder::new(out);
+    image::ImageEncoder::write_image(
+        enc,
+        &rgb_bytes,
+        buf.width,
+        buf.height,
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(std::io::Error::other)
+}
+
+fn pipe_to_wl_copy(
+    mime: &str,
+    write: impl FnOnce(&mut std::process::ChildStdin) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut child = Command::new("wl-copy")
+        .arg("--type")
+        .arg(mime)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Close the pipe and reap wl-copy even on a broken pipe or encoding error.
+    let written = write(child.stdin.as_mut().expect("piped stdin"));
+    let status = child.wait()?;
+    written?;
+    if !status.success() {
+        return Err(std::io::Error::other(status.to_string()));
+    }
+    Ok(())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+fn find_sima_binary() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("sima");
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let cand = PathBuf::from(home).join(".local/bin/sima");
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join("sima");
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 fn fill_rect(buf: &mut [u32], bw: i32, bh: i32, r: Rect, color: u32) {
@@ -2020,6 +3454,336 @@ fn fill_rect(buf: &mut [u32], bw: i32, bh: i32, r: Rect, color: u32) {
         let end = (y * bw + x1) as usize;
         buf[start..end].fill(color);
     }
+}
+
+fn darken_buf(buf: &mut [u32], weight: u32) {
+    for px in buf.iter_mut() {
+        *px = lerp_px(*px, 0, weight);
+    }
+}
+
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 5 {
+        return s.to_string();
+    }
+    let keep = max_chars - 1;
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+fn rounded_rect_sdf(px: f32, py: f32, r: Rect, radius: f32) -> f32 {
+    let cx = r.x as f32 + r.w as f32 * 0.5;
+    let cy = r.y as f32 + r.h as f32 * 0.5;
+    let hx = r.w as f32 * 0.5 - radius;
+    let hy = r.h as f32 * 0.5 - radius;
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - radius
+}
+
+fn blend_px(dst: u32, src: u32, alpha: f32) -> u32 {
+    let w = (alpha.clamp(0.0, 1.0) * 256.0).round() as u32;
+    if w == 0 {
+        dst
+    } else if w >= 256 {
+        src
+    } else {
+        lerp_px(dst, src, w)
+    }
+}
+
+fn fill_rounded_rect(buf: &mut [u32], bw: i32, bh: i32, r: Rect, radius: f32, color: u32) {
+    let rad = radius.min(r.w as f32 * 0.5).min(r.h as f32 * 0.5).max(0.0);
+    let x0 = r.x.max(0);
+    let y0 = r.y.max(0);
+    let x1 = (r.x + r.w).min(bw);
+    let y1 = (r.y + r.h).min(bh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let cr = rad.ceil() as i32 + 1;
+    for y in y0..y1 {
+        let in_corner_y = y < r.y + cr || y >= r.y + r.h - cr;
+        let row_off = (y * bw) as usize;
+        if !in_corner_y {
+            buf[row_off + x0 as usize..row_off + x1 as usize].fill(color);
+            continue;
+        }
+        let py = y as f32 + 0.5;
+        for x in x0..x1 {
+            if x >= r.x + cr && x < r.x + r.w - cr {
+                buf[row_off + x as usize] = color;
+                continue;
+            }
+            let d = rounded_rect_sdf(x as f32 + 0.5, py, r, rad);
+            let a = (0.5 - d).clamp(0.0, 1.0);
+            if a > 0.0 {
+                buf[row_off + x as usize] = blend_px(buf[row_off + x as usize], color, a);
+            }
+        }
+    }
+}
+
+fn stroke_rounded_rect(
+    buf: &mut [u32],
+    bw: i32,
+    bh: i32,
+    r: Rect,
+    radius: f32,
+    thickness: f32,
+    color: u32,
+) {
+    let rad = radius.min(r.w as f32 * 0.5).min(r.h as f32 * 0.5).max(0.0);
+    let t = thickness.max(1.0);
+    let pad = t.ceil() as i32 + 1;
+    let x0 = (r.x - pad).max(0);
+    let y0 = (r.y - pad).max(0);
+    let x1 = (r.x + r.w + pad).min(bw);
+    let y1 = (r.y + r.h + pad).min(bh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let inner_x0 = r.x + rad.ceil() as i32 + pad;
+    let inner_x1 = r.x + r.w - rad.ceil() as i32 - pad;
+    let inner_y0 = r.y + rad.ceil() as i32 + pad;
+    let inner_y1 = r.y + r.h - rad.ceil() as i32 - pad;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let row_off = (y * bw) as usize;
+        for x in x0..x1 {
+            if y >= inner_y0 && y < inner_y1 && x >= inner_x0 && x < inner_x1 {
+                continue;
+            }
+            let d = rounded_rect_sdf(x as f32 + 0.5, py, r, rad);
+            let outer = (0.5 - d).clamp(0.0, 1.0);
+            let inner = (0.5 - (d + t)).clamp(0.0, 1.0);
+            let a = (outer - inner).clamp(0.0, 1.0);
+            if a > 0.0 {
+                buf[row_off + x as usize] = blend_px(buf[row_off + x as usize], color, a);
+            }
+        }
+    }
+}
+
+fn draw_rounded_shadow(
+    buf: &mut [u32],
+    bw: i32,
+    bh: i32,
+    r: Rect,
+    radius: f32,
+    spread: f32,
+    max_alpha: f32,
+) {
+    let sp = spread.max(1.0);
+    let pad = sp.ceil() as i32;
+    let y_off = (sp * 0.25).round() as i32;
+    let sr = Rect {
+        x: r.x,
+        y: r.y + y_off,
+        w: r.w,
+        h: r.h,
+    };
+    let rad = radius.min(sr.w as f32 * 0.5).min(sr.h as f32 * 0.5).max(0.0);
+    let x0 = (sr.x - pad).max(0);
+    let y0 = (sr.y - pad).max(0);
+    let x1 = (sr.x + sr.w + pad).min(bw);
+    let y1 = (sr.y + sr.h + pad).min(bh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let row_off = (y * bw) as usize;
+        for x in x0..x1 {
+            // Skip interior of the card itself (will be painted over immediately)
+            if x >= r.x + 2 && x < r.x + r.w - 2 && y >= r.y + 2 && y < r.y + r.h - 2 {
+                continue;
+            }
+            let d = rounded_rect_sdf(x as f32 + 0.5, py, sr, rad);
+            if d >= sp {
+                continue;
+            }
+            let t = (1.0 - (d.max(0.0) / sp)).clamp(0.0, 1.0);
+            let a = t * t * max_alpha;
+            if a > 0.002 {
+                buf[row_off + x as usize] = blend_px(buf[row_off + x as usize], 0, a);
+            }
+        }
+    }
+}
+
+fn remap_map_after_remove<V>(map: &mut HashMap<usize, V>, removed: usize) {
+    let old = std::mem::take(map);
+    for (k, v) in old {
+        if k < removed {
+            map.insert(k, v);
+        } else if k > removed {
+            map.insert(k - 1, v);
+        }
+    }
+}
+
+fn remap_deque_after_remove(deque: &mut VecDeque<usize>, removed: usize) {
+    let old = std::mem::take(deque);
+    for k in old {
+        if k < removed {
+            deque.push_back(k);
+        } else if k > removed {
+            deque.push_back(k - 1);
+        }
+    }
+}
+
+fn xdg_trash_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+        .map(|d| d.join("Trash"))
+}
+
+fn trash_encode_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::new();
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn format_trash_timestamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}")
+}
+
+fn move_to_trash(path: &Path) -> std::io::Result<()> {
+    let trash_dir = xdg_trash_dir().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "无法确定回收站目录")
+    })?;
+    move_to_trash_in(path, &trash_dir)
+}
+
+fn move_to_trash_in(path: &Path, trash_dir: &Path) -> std::io::Result<()> {
+    let files_dir = trash_dir.join("files");
+    let info_dir = trash_dir.join("info");
+    std::fs::create_dir_all(&files_dir)?;
+    std::fs::create_dir_all(&info_dir)?;
+
+    let abs_path = std::path::absolute(path)?;
+    let kind = std::fs::symlink_metadata(&abs_path)?.file_type();
+    if !kind.is_file() && !kind.is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "只能移除图片文件或链接",
+        ));
+    }
+    let orig_name = abs_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image");
+    let stem = Path::new(orig_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(orig_name);
+    let ext = Path::new(orig_name).extension().and_then(|e| e.to_str());
+
+    let mut suffix = 0u32;
+    let (dst_file, info_path, mut info_file) = loop {
+        let candidate = if suffix == 0 {
+            orig_name.to_string()
+        } else if let Some(e) = ext {
+            format!("{stem}_{suffix}.{e}")
+        } else {
+            format!("{orig_name}_{suffix}")
+        };
+        let dst_file = files_dir.join(&candidate);
+        let info_path = info_dir.join(format!("{candidate}.trashinfo"));
+        if dst_file.symlink_metadata().is_ok() {
+            suffix += 1;
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&info_path)
+        {
+            Ok(f) => break (dst_file, info_path, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let info_body = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+        trash_encode_path(&abs_path),
+        format_trash_timestamp(now),
+    );
+    if let Err(e) = info_file.write_all(info_body.as_bytes()) {
+        let _ = std::fs::remove_file(&info_path);
+        return Err(e);
+    }
+    drop(info_file);
+
+    if let Err(e) = std::fs::rename(&abs_path, &dst_file) {
+        if e.raw_os_error() == Some(18) {
+            // Cross-device link (EXDEV): fall back to copy + remove
+            let copied = if kind.is_symlink() {
+                // Copy the link itself across filesystems, never the target bytes.
+                std::fs::read_link(&abs_path)
+                    .and_then(|target| std::os::unix::fs::symlink(target, &dst_file))
+            } else {
+                std::fs::copy(&abs_path, &dst_file).map(|_| ())
+            };
+            if let Err(copy_err) = copied {
+                if !kind.is_symlink() {
+                    let _ = std::fs::remove_file(&dst_file);
+                }
+                let _ = std::fs::remove_file(&info_path);
+                return Err(copy_err);
+            }
+            if let Err(rm_err) = std::fs::remove_file(&abs_path) {
+                let _ = std::fs::remove_file(&dst_file);
+                let _ = std::fs::remove_file(&info_path);
+                return Err(rm_err);
+            }
+        } else {
+            let _ = std::fs::remove_file(&info_path);
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 fn stroke_rect(buf: &mut [u32], bw: i32, bh: i32, r: Rect, color: u32, t: i32) {
@@ -2051,7 +3815,12 @@ fn stroke_rect(buf: &mut [u32], bw: i32, bh: i32, r: Rect, color: u32, t: i32) {
     );
 }
 
-fn fit_rect_centered_f32(bounds: Rect, cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+fn fit_rect_centered_f32(
+    bounds: Rect,
+    cw: f32,
+    ch: f32,
+    allow_upscale: bool,
+) -> (f32, f32, f32, f32) {
     if cw <= 0.0 || ch <= 0.0 || bounds.w <= 0 || bounds.h <= 0 {
         return (
             bounds.x as f32,
@@ -2060,7 +3829,10 @@ fn fit_rect_centered_f32(bounds: Rect, cw: f32, ch: f32) -> (f32, f32, f32, f32)
             bounds.h as f32,
         );
     }
-    let scale = (bounds.w as f32 / cw).min(bounds.h as f32 / ch);
+    let mut scale = (bounds.w as f32 / cw).min(bounds.h as f32 / ch);
+    if !allow_upscale {
+        scale = scale.min(1.0);
+    }
     let w = cw * scale;
     let h = ch * scale;
     let x = bounds.x as f32 + (bounds.w as f32 - w) * 0.5;
@@ -2069,7 +3841,7 @@ fn fit_rect_centered_f32(bounds: Rect, cw: f32, ch: f32) -> (f32, f32, f32, f32)
 }
 
 fn fit_rect_centered_i32(bounds: Rect, cw: u32, ch: u32) -> Rect {
-    let (x, y, w, h) = fit_rect_centered_f32(bounds, cw as f32, ch as f32);
+    let (x, y, w, h) = fit_rect_centered_f32(bounds, cw as f32, ch as f32, true);
     Rect {
         x: x.round() as i32,
         y: y.round() as i32,
@@ -2273,33 +4045,206 @@ fn blit_scaled_fast(
     for_each_band(region, bw_usize, vis_w, y0, draw_rows_bilinear);
 }
 
-/// Header-only size check. Formats we cannot probe are preloaded as usual.
-fn too_big_to_preload(path: &Path) -> bool {
-    image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .ok()
-        .and_then(|r| r.into_dimensions().ok())
-        // 4 bytes per pixel, plus a third for the mipmap chain
-        .is_some_and(|(w, h)| w as u64 * h as u64 * 16 / 3 > PRELOAD_MAX_BYTES as u64)
+/// A skipped preload returns None. Probing and decoding share one open file.
+fn decode_full(
+    path: &Path,
+    bg: (u8, u8, u8),
+    preload: bool,
+) -> Result<Option<DecodedImage>, String> {
+    let mut reader = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    if let Some(kind) = animation_kind(&mut reader) {
+        // A single frame fitting the cache says little about the entire animation.
+        if preload {
+            return Ok(None);
+        }
+        return decode_animated(&mut reader, kind, bg).map(Some);
+    }
+    if preload {
+        let dimensions = image::ImageReader::new(&mut reader)
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok());
+        // Four bytes per pixel plus a third for the mipmap chain.
+        if dimensions
+            .is_some_and(|(w, h)| u64::from(w) * u64::from(h) > PRELOAD_MAX_BYTES as u64 * 3 / 16)
+        {
+            return Ok(None);
+        }
+        reader.rewind().map_err(|e| e.to_string())?;
+    }
+    let base = if let Some(base) = decode_fast_native(&mut reader, bg, None) {
+        base
+    } else {
+        let img = open_image_auto(path, reader, bg, None)?;
+        PixelBuf::from_dynamic(img, bg)
+    };
+    Ok(Some(build_decoded_image(base)))
 }
 
-fn decode_full(path: &Path, bg: (u8, u8, u8)) -> Result<DecodedImage, String> {
-    if let Some(base) = decode_fast_native(path, bg, None) {
-        return Ok(build_decoded_image(base));
+/// Returns true if the WebP header has a VP8X chunk with the Animation flag (bit 1) set.
+fn is_animated_webp_header(head: &[u8]) -> bool {
+    head.len() >= 21
+        && &head[0..4] == b"RIFF"
+        && &head[8..12] == b"WEBP"
+        && &head[12..16] == b"VP8X"
+        && (head[20] & 0x02) != 0
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AnimationKind {
+    Gif,
+    WebP,
+    Apng,
+}
+
+fn animation_kind(reader: &mut BufReader<File>) -> Option<AnimationKind> {
+    let head = reader.fill_buf().ok()?;
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return Some(AnimationKind::Gif);
     }
-    let img = open_image_auto(path, bg, None)?;
-    let base = PixelBuf::from_dynamic(img, bg);
-    Ok(build_decoded_image(base))
+    if is_animated_webp_header(head) {
+        return Some(AnimationKind::WebP);
+    }
+    if !head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let animated = has_png_actl_chunk(reader);
+    reader.rewind().ok()?;
+    animated.then_some(AnimationKind::Apng)
+}
+
+fn has_png_actl_chunk(f: &mut BufReader<File>) -> bool {
+    if f.seek(SeekFrom::Start(8)).is_err() {
+        return false;
+    }
+    let mut hdr = [0u8; 8];
+    for _ in 0..64 {
+        if f.read_exact(&mut hdr).is_err() {
+            return false;
+        }
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as i64;
+        let kind = &hdr[4..8];
+        if kind == b"acTL" {
+            return true;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            return false;
+        }
+        if f.seek_relative(len + 4).is_err() {
+            return false;
+        }
+    }
+    false
+}
+
+fn normalize_frame_delay(delay: image::Delay, is_gif: bool) -> Duration {
+    let (num, den) = delay.numer_denom_ms();
+    let ms = if den == 0 {
+        100
+    } else {
+        (num as u64 + den as u64 / 2) / den as u64
+    };
+    let clamped = if is_gif {
+        // Standard browser/viewer behavior: GIF delays <= 10ms default to 100ms
+        if ms <= 10 { 100 } else { ms }
+    } else if ms == 0 {
+        100
+    } else {
+        ms.max(16)
+    };
+    Duration::from_millis(clamped)
+}
+
+fn collect_anim_frames(
+    frames_iter: image::Frames<'_>,
+    bg: (u8, u8, u8),
+    is_gif: bool,
+) -> Result<DecodedImage, String> {
+    let mut frames = Vec::new();
+    let mut total_bytes: usize = 0;
+    for frame_res in frames_iter {
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(e) => {
+                if !frames.is_empty() {
+                    break;
+                }
+                return Err(e.to_string());
+            }
+        };
+        let delay = normalize_frame_delay(frame.delay(), is_gif);
+        let rgba = frame.into_buffer();
+        let (w, h) = rgba.dimensions();
+        let px_count = (w as usize).saturating_mul(h as usize);
+        if px_count == 0 || px_count > MAX_IMAGE_PIXELS {
+            if frames.is_empty() {
+                return Err("动图尺寸异常".to_string());
+            }
+            break;
+        }
+        let frame_bytes = px_count
+            .saturating_mul(4)
+            .saturating_add(std::mem::size_of::<AnimFrame>());
+        if !frames.is_empty() && total_bytes.saturating_add(frame_bytes) > MAX_ANIM_BYTES {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(frame_bytes);
+        let buf = PixelBuf::from_rgba8_raw(w, h, rgba.as_raw(), bg);
+        frames.push(AnimFrame { buf, delay });
+        // All animation decoders yield frames on the same logical canvas.
+        if total_bytes.saturating_add(frame_bytes) > MAX_ANIM_BYTES {
+            break;
+        }
+    }
+    if frames.is_empty() {
+        return Err("动图不包含有效帧".to_string());
+    }
+    if frames.len() == 1 {
+        return Ok(build_decoded_image(frames.pop().unwrap().buf));
+    }
+    Ok(DecodedImage {
+        levels: Vec::new(),
+        frames,
+    })
+}
+
+fn decode_animated(
+    reader: &mut BufReader<File>,
+    kind: AnimationKind,
+    bg: (u8, u8, u8),
+) -> Result<DecodedImage, String> {
+    // Check before the frame iterator allocates its full RGBA canvas.
+    fn checked<T: ImageDecoder>(decoder: image::ImageResult<T>) -> Result<T, String> {
+        let decoder = decoder.map_err(|e| e.to_string())?;
+        let (w, h) = decoder.dimensions();
+        let pixels = u64::from(w) * u64::from(h);
+        if pixels == 0 || pixels > MAX_IMAGE_PIXELS as u64 {
+            return Err("动图尺寸异常".to_string());
+        }
+        Ok(decoder)
+    }
+    let frames = match kind {
+        AnimationKind::Gif => checked(image::codecs::gif::GifDecoder::new(reader))?.into_frames(),
+        AnimationKind::WebP => {
+            checked(image::codecs::webp::WebPDecoder::new(reader))?.into_frames()
+        }
+        AnimationKind::Apng => checked(image::codecs::png::PngDecoder::new(reader))?
+            .apng()
+            .map_err(|e| e.to_string())?
+            .into_frames(),
+    };
+    collect_anim_frames(frames, bg, kind == AnimationKind::Gif)
 }
 
 fn decode_thumb(path: &Path, bg: (u8, u8, u8)) -> Option<PixelBuf> {
     if let Some(cached) = load_disk_thumb(path, bg) {
         return Some(cached);
     }
-    let thumb = if let Some(small) = decode_fast_native(path, bg, Some(THUMB_MAX_DIM)) {
+    let mut reader = BufReader::new(File::open(path).ok()?);
+    let thumb = if let Some(small) = decode_fast_native(&mut reader, bg, Some(THUMB_MAX_DIM)) {
         small.make_thumb(rgb_t(bg))
     } else {
-        let img = open_image_auto(path, bg, Some(THUMB_MAX_DIM * 2)).ok()?;
+        let img = open_image_auto(path, reader, bg, Some(THUMB_MAX_DIM * 2)).ok()?;
         PixelBuf::thumb_from_dynamic(img, bg)
     };
     save_disk_thumb(path, bg, &thumb);
@@ -2313,6 +4258,7 @@ const RTLD_LAZY: c_int = 1;
 const RTLD_LOCAL: c_int = 0;
 
 unsafe extern "C" {
+    fn dlclose(handle: *mut c_void) -> c_int;
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
@@ -2338,6 +4284,7 @@ fn webp_lib() -> Option<&'static WebpLib> {
                         decode_bgra_into: std::mem::transmute(db),
                     });
                 }
+                dlclose(h);
             }
         }
         None
@@ -2408,6 +4355,7 @@ fn turbojpeg_lib() -> Option<&'static TurboJpegLib> {
                         decompress2: std::mem::transmute(dec),
                     });
                 }
+                dlclose(h);
             }
         }
         None
@@ -2415,11 +4363,13 @@ fn turbojpeg_lib() -> Option<&'static TurboJpegLib> {
     .as_ref()
 }
 
-fn decode_fast_native(path: &Path, bg: (u8, u8, u8), thumb_dim: Option<u32>) -> Option<PixelBuf> {
-    // Sniff first 12 bytes to route WebP / JPEG to SIMD native decoders regardless of extension
-    let mut f = File::open(path).ok()?;
-    let mut head = [0u8; 12];
-    let n = f.read(&mut head).ok()?;
+fn decode_fast_native(
+    reader: &mut BufReader<File>,
+    bg: (u8, u8, u8),
+    thumb_dim: Option<u32>,
+) -> Option<PixelBuf> {
+    let head = reader.fill_buf().ok()?;
+    let n = head.len();
     if n < 3 {
         return None;
     }
@@ -2428,12 +4378,26 @@ fn decode_fast_native(path: &Path, bg: (u8, u8, u8), thumb_dim: Option<u32>) -> 
     if !is_jpeg && !is_webp {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
     if is_webp {
-        decode_webp_native(&data, bg)
+        if is_animated_webp_header(head) {
+            return None;
+        }
+        webp_lib()?;
     } else {
-        decode_jpeg_turbo(&data, thumb_dim)
+        turbojpeg_lib()?;
     }
+    let mut data = Vec::new();
+    let decoded = reader.read_to_end(&mut data).ok().and_then(|_| {
+        if is_webp {
+            decode_webp_native(&data, bg)
+        } else {
+            decode_jpeg_turbo(&data, thumb_dim)
+        }
+    });
+    if decoded.is_none() {
+        reader.rewind().ok()?;
+    }
+    decoded
 }
 
 fn decode_webp_native(data: &[u8], bg: (u8, u8, u8)) -> Option<PixelBuf> {
@@ -2621,7 +4585,10 @@ fn thumb_cache_path(path: &Path, bg: (u8, u8, u8)) -> Option<PathBuf> {
 
 fn load_disk_thumb(path: &Path, bg: (u8, u8, u8)) -> Option<PixelBuf> {
     let cp = thumb_cache_path(path, bg)?;
-    let bytes = std::fs::read(cp).ok()?;
+    let file = File::open(cp).ok()?;
+    let max_bytes = 12 + u64::from(THUMB_MAX_DIM * 2).pow(2) * 4;
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() < 12 || &bytes[0..4] != b"SMVT" {
         return None;
     }
@@ -2662,6 +4629,12 @@ fn save_disk_thumb(path: &Path, bg: (u8, u8, u8), thumb: &PixelBuf) {
     let _ = std::fs::write(cp, out);
 }
 
+fn is_thumb_entry(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|s| s.strip_suffix(".smvt"))
+        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Keep ~/.cache/simv/thumbs bounded (<= 2000 files, pruning oldest to 1500) in background.
 fn prune_disk_thumbs_async() {
     thread::spawn(|| {
@@ -2671,11 +4644,24 @@ fn prune_disk_thumbs_async() {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut files: Vec<(SystemTime, PathBuf)> = entries
-            .filter_map(|e| {
-                let p = e.ok()?.path();
-                let m = p.metadata().ok()?.modified().ok()?;
-                Some((m, p))
+        // Most launches only need a directory listing. Stat the cache files
+        // for sorting only if the count actually exceeds the limit.
+        let paths: Vec<_> = entries
+            .flatten()
+            .filter(|e| is_thumb_entry(&e.file_name()))
+            .map(|e| e.path())
+            .collect();
+        if paths.len() <= 2000 {
+            return;
+        }
+        let mut files: Vec<_> = paths
+            .into_iter()
+            .filter_map(|p| {
+                let meta = p.symlink_metadata().ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                Some((meta.modified().ok()?, p))
             })
             .collect();
         if files.len() <= 2000 {
@@ -2694,19 +4680,22 @@ fn prune_disk_thumbs_async() {
 /// so startup stays zero-overhead while still supporting uncommon formats.
 fn open_image_auto(
     path: &Path,
+    mut input: BufReader<File>,
     bg: (u8, u8, u8),
     max_dim: Option<u32>,
 ) -> Result<image::DynamicImage, String> {
-    if is_svg_file(path) {
+    if is_svg_file(path, input.fill_buf().unwrap_or_default()) {
         if let Ok(img) = decode_via_rsvg(path, max_dim.unwrap_or(2048)) {
             return Ok(img);
         }
         return decode_via_magick(path, bg, max_dim);
     }
 
-    let primary_err = match image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-    {
+    let mut reader = image::ImageReader::new(&mut input);
+    if let Ok(format) = image::ImageFormat::from_path(path) {
+        reader.set_format(format);
+    }
+    let primary_err = match reader.with_guessed_format() {
         Ok(reader) => match reader.decode() {
             Ok(img) => return Ok(img),
             Err(e) => e.to_string(),
@@ -2719,22 +4708,17 @@ fn open_image_auto(
     })
 }
 
-fn is_svg_file(path: &Path) -> bool {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz") {
-            return true;
-        }
+fn is_svg_file(path: &Path, head: &[u8]) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && (ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
+    {
+        return true;
     }
-    if let Ok(mut f) = File::open(path) {
-        let mut head = [0u8; 256];
-        if let Ok(n) = f.read(&mut head) {
-            if let Ok(s) = std::str::from_utf8(&head[..n]) {
-                let t = s.trim_start();
-                return t.starts_with("<svg") || (t.starts_with("<?xml") && t.contains("<svg"));
-            }
-        }
-    }
-    false
+    let head = &head[..head.len().min(256)];
+    std::str::from_utf8(head).is_ok_and(|s| {
+        let t = s.trim_start();
+        t.starts_with("<svg") || (t.starts_with("<?xml") && t.contains("<svg"))
+    })
 }
 
 fn decode_via_rsvg(path: &Path, width: u32) -> Result<image::DynamicImage, String> {
@@ -2790,16 +4774,43 @@ enum StartupInput {
     FileList {
         dir: PathBuf,
         files: Vec<PathBuf>,
-        temp_file: Option<PathBuf>,
+        temp_file: Option<StdinTemp>,
     },
 }
 
 impl Drop for SimvApp {
     fn drop(&mut self) {
-        if let Some(p) = self.stdin_temp.take() {
-            let _ = std::fs::remove_file(p);
-        }
+        self.full_queue.close();
+        self.thumb_queue.close();
     }
+}
+
+// Own the path before any write or window setup can fail.
+struct StdinTemp(PathBuf);
+
+impl Drop for StdinTemp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn spool_image(dir: &Path, head: &[u8], mut rest: impl Read) -> std::io::Result<StdinTemp> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let ext = if is_svg_file(Path::new(""), head) {
+        "svg"
+    } else {
+        "img"
+    };
+    let path = dir.join(format!("simv-stdin-{}.{ext}", std::process::id()));
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let temp = StdinTemp(path);
+    file.write_all(head)?;
+    std::io::copy(&mut rest, &mut file)?;
+    Ok(temp)
 }
 
 fn looks_like_binary_image(buf: &[u8]) -> bool {
@@ -2825,21 +4836,14 @@ fn looks_like_binary_image(buf: &[u8]) -> bool {
     {
         return true;
     }
-    // SVG text stream
-    let head = &buf[..buf.len().min(256)];
-    if let Ok(s) = std::str::from_utf8(head) {
-        let t = s.trim_start();
-        if t.starts_with("<svg") || (t.starts_with("<?xml") && t.contains("<svg")) {
-            return true;
-        }
-    }
-    false
+    is_svg_file(Path::new(""), buf)
 }
 
 fn read_stdin_input(explicit: bool) -> StartupInput {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut buf = Vec::new();
-    if std::io::stdin().read_to_end(&mut buf).is_err() || buf.is_empty() {
+    let mut input = std::io::stdin().lock();
+    if input.by_ref().take(256).read_to_end(&mut buf).is_err() || buf.is_empty() {
         if !explicit {
             return StartupInput::Target(None);
         }
@@ -2855,22 +4859,29 @@ fn read_stdin_input(explicit: bool) -> StartupInput {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let ext = if std::str::from_utf8(&buf[..buf.len().min(256)])
-            .map(|s| s.trim_start().starts_with("<svg") || s.contains("<svg"))
-            .unwrap_or(false)
-        {
-            "svg"
-        } else {
-            "img"
-        };
-        let tmp_path = tmp_dir.join(format!("simv-stdin-{}.{ext}", std::process::id()));
-        if std::fs::write(&tmp_path, &buf).is_ok() {
-            return StartupInput::FileList {
+        return match spool_image(&tmp_dir, &buf, input) {
+            Ok(temp) => StartupInput::FileList {
                 dir: cwd,
-                files: vec![tmp_path.clone()],
-                temp_file: Some(tmp_path),
-            };
-        }
+                files: vec![temp.0.clone()],
+                temp_file: Some(temp),
+            },
+            Err(e) => {
+                eprintln!("simv: failed to store stdin image: {e}");
+                StartupInput::FileList {
+                    dir: cwd,
+                    files: Vec::new(),
+                    temp_file: None,
+                }
+            }
+        };
+    }
+    if let Err(e) = input.read_to_end(&mut buf) {
+        eprintln!("simv: failed to read stdin paths: {e}");
+        return StartupInput::FileList {
+            dir: cwd,
+            files: Vec::new(),
+            temp_file: None,
+        };
     }
 
     let text = String::from_utf8_lossy(&buf);
@@ -2884,7 +4895,7 @@ fn read_stdin_input(explicit: bool) -> StartupInput {
         let p = PathBuf::from(line);
         let resolved = if p.is_absolute() { p } else { cwd.join(p) };
         if resolved.is_file() {
-            files.push(resolved.canonicalize().unwrap_or(resolved));
+            files.push(image_path(resolved));
         }
     }
     let dir = files
@@ -2914,10 +4925,17 @@ simv - 轻量的 Wayland 原生看图工具
 
 按键:
   ↓ → j / ↑ ← k          下一张 / 上一张
+  y / Ctrl+C             复制当前图片到剪贴板
+  e                      用 sima 打开标注
+  1                      切换 1:1 原始大小 / 适应窗口
   0 r                    重置缩放和位置
+  b                      隐藏 / 显示侧边栏
+  f                      切换全屏
+  d Delete               将当前图片移至回收站（需确认）
   q Esc                  退出
 
 鼠标:
+  右键                   打开快捷菜单
   滚轮                   缩放图片；在侧栏上滚动列表
   拖动 / 双击            移动图片 / 重置缩放和位置
   拖动分隔线             调整侧栏宽度
@@ -2926,7 +4944,6 @@ simv - 轻量的 Wayland 原生看图工具
 /// Handle `--help`, `--version` and `--`; anything else starting with `-` is an error.
 /// A lone `-` is left alone: it means stdin.
 fn handle_options(args: &mut Vec<std::ffi::OsString>) {
-    use std::io::Write;
     let mut i = 0;
     while i < args.len() {
         let text = match args[i].to_str() {
@@ -2978,7 +4995,7 @@ fn parse_startup_input() -> StartupInput {
         let p = PathBuf::from(a);
         let resolved = if p.is_absolute() { p } else { cwd.join(p) };
         if resolved.is_file() {
-            files.push(resolved.canonicalize().unwrap_or(resolved));
+            files.push(image_path(resolved));
         }
     }
     let dir = files
@@ -2992,38 +5009,51 @@ fn parse_startup_input() -> StartupInput {
     }
 }
 
+/// Resolve the directory but keep the selected entry, even when it is a symlink.
+fn image_path(path: PathBuf) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(dir) = parent.canonicalize()
+    {
+        return dir.join(name);
+    }
+    std::path::absolute(&path).unwrap_or(path)
+}
+
 fn resolve_target(target: Option<PathBuf>) -> (PathBuf, Option<PathBuf>) {
-    let path = match target {
-        Some(p) => p.canonicalize().unwrap_or(p),
-        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    };
-    if path.is_file() {
-        let dir = path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        (dir, Some(path))
-    } else {
-        (path, None)
+    match target {
+        Some(p) if p.is_file() => {
+            let path = image_path(p);
+            let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+            (dir, Some(path))
+        }
+        Some(p) => (p.canonicalize().unwrap_or(p), None),
+        None => (
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            None,
+        ),
     }
 }
 
 fn is_supported_image(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| SUPPORTED_EXTS.contains(&e.to_ascii_lowercase().as_str()))
-            .unwrap_or(false)
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SUPPORTED_EXTS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
 }
 
-fn scan_images(dir: &Path) -> Vec<PathBuf> {
+fn scan_images(dir: &Path, initial: Option<&Path>) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut files: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| is_supported_image(p))
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !is_supported_image(&path) && Some(path.as_path()) != initial {
+                return None;
+            }
+            let kind = entry.file_type().ok()?;
+            (kind.is_file() || (kind.is_symlink() && path.is_file())).then_some(path)
+        })
         .collect();
     files.sort_by(|a, b| {
         let na = a.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
@@ -3034,63 +5064,53 @@ fn scan_images(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let mut ia = a.chars().peekable();
-    let mut ib = b.chars().peekable();
-    loop {
-        match (ia.peek(), ib.peek()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(&ca), Some(&cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
-                let mut na = String::new();
-                while let Some(&c) = ia.peek() {
-                    if c.is_ascii_digit() {
-                        na.push(c);
-                        ia.next();
-                    } else {
-                        break;
-                    }
-                }
-                let mut nb = String::new();
-                while let Some(&c) = ib.peek() {
-                    if c.is_ascii_digit() {
-                        nb.push(c);
-                        ib.next();
-                    } else {
-                        break;
-                    }
-                }
-                let ord = na
-                    .trim_start_matches('0')
-                    .len()
-                    .cmp(&nb.trim_start_matches('0').len())
-                    .then_with(|| na.trim_start_matches('0').cmp(nb.trim_start_matches('0')))
-                    .then_with(|| na.len().cmp(&nb.len()));
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
+    let (mut a, mut b) = (a, b);
+    while let (Some(ca), Some(cb)) = (a.chars().next(), b.chars().next()) {
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let na = &a[..a.bytes().take_while(u8::is_ascii_digit).count()];
+            let nb = &b[..b.bytes().take_while(u8::is_ascii_digit).count()];
+            a = &a[na.len()..];
+            b = &b[nb.len()..];
+            let (va, vb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+            let ord = va
+                .len()
+                .cmp(&vb.len())
+                .then_with(|| va.cmp(vb))
+                .then_with(|| na.len().cmp(&nb.len()));
+            if !ord.is_eq() {
+                return ord;
             }
-            (Some(&ca), Some(&cb)) => {
-                let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
-                ia.next();
-                ib.next();
+        } else {
+            let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+            if !ord.is_eq() {
+                return ord;
             }
+            a = &a[ca.len_utf8()..];
+            b = &b[cb.len_utf8()..];
         }
     }
+    a.len().cmp(&b.len())
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let input = parse_startup_input();
-    let event_loop = EventLoop::<UserEvent>::with_user_event()
-        .build()
-        .expect("create event loop");
+    let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
+        Ok(event_loop) => event_loop,
+        Err(e) => {
+            eprintln!("simv: 无法创建 Wayland 事件循环: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let mut app = SimvApp::new(input, proxy);
-    let _ = event_loop.run_app(&mut app);
+    match event_loop.run_app(&mut app) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("simv: Wayland 事件循环失败: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 use std::os::unix::fs::FileTypeExt;
 const MAX_THUMB_QUEUE: usize = 48;
@@ -3100,6 +5120,131 @@ const MAX_IMAGE_PIXELS: usize = 134_217_728; // 128 MP (~512 MB), prevents OOM o
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("simv-{label}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn animation_waits_for_selection_but_static_png_preloads() {
+        let dir = test_dir("animation");
+        let path = dir.join("animation.gif");
+        {
+            let mut gif = image::codecs::gif::GifEncoder::new(File::create(&path).unwrap());
+            for v in [0, 255] {
+                let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([v, 0, 0, 255]));
+                gif.encode_frame(image::Frame::new(image)).unwrap();
+            }
+        }
+        let bg = (0, 0, 0);
+        assert!(decode_full(&path, bg, true).unwrap().is_none());
+        let img = decode_full(&path, bg, false).unwrap().unwrap();
+        assert_eq!(img.frames.len(), 2);
+        let png = dir.join("static.png");
+        image::RgbaImage::new(2, 3).save(&png).unwrap();
+        let still = decode_full(&png, bg, true).unwrap().unwrap();
+        assert_eq!((still.base().width, still.base().height), (2, 3));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clipboard_streams_static_png_and_encodes_other_images() {
+        let dir = test_dir("clipboard");
+        let png = dir.join("alpha.png");
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([5, 6, 7, 80]))
+            .save(&png)
+            .unwrap();
+        let decoded = decode_full(&png, (0, 0, 0), false).unwrap().unwrap();
+        let mut bytes = Vec::new();
+        write_clipboard_png(&png, &decoded, &mut bytes).unwrap();
+        assert_eq!(bytes, std::fs::read(&png).unwrap());
+        std::fs::remove_file(&png).unwrap();
+        bytes.clear();
+        write_clipboard_png(&png, &decoded, &mut bytes).unwrap();
+        let rgb = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_eq!(rgb.dimensions(), (3, 2));
+        assert_eq!(rgb.get_pixel(0, 0).0, [2, 2, 2]);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn trash_preserves_link_target_and_existing_dangling_link() {
+        use std::os::unix::fs::symlink;
+        let dir = test_dir("link");
+        let original = dir.join("original.png");
+        let link = dir.join("alias");
+        std::fs::write(&original, b"original").unwrap();
+        symlink("original.png", &link).unwrap();
+        let (parent, selected) = resolve_target(Some(link.clone()));
+        assert_eq!(selected.as_ref(), Some(&link));
+        assert!(scan_images(&parent, selected.as_deref()).contains(&link));
+        let trash = dir.join("trash");
+        std::fs::create_dir_all(trash.join("files")).unwrap();
+        symlink("missing", trash.join("files/alias")).unwrap();
+        move_to_trash_in(&link, &trash).unwrap();
+        assert!(link.symlink_metadata().is_err());
+        assert_eq!(std::fs::read(&original).unwrap(), b"original");
+        assert_eq!(
+            trash.join("files/alias").read_link().unwrap(),
+            Path::new("missing")
+        );
+        assert_eq!(
+            trash.join("files/alias_1").read_link().unwrap(),
+            Path::new("original.png")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stdin_spool_is_private_exclusive_and_cleaned_on_read_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read failed"))
+            }
+        }
+        let dir = test_dir("stdin");
+        let temp = spool_image(&dir, b"head", &b"tail"[..]).unwrap();
+        assert!(spool_image(&dir, b"other", std::io::empty()).is_err());
+        assert_eq!(std::fs::read(&temp.0).unwrap(), b"headtail");
+        assert_eq!(temp.0.metadata().unwrap().permissions().mode() & 0o077, 0);
+        drop(temp);
+        assert!(spool_image(&dir, b"head", Failed).is_err());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn close_discards_queued_work_and_releases_waiters() {
+        let q = WorkQueue::new();
+        q.push_back(1);
+        q.close();
+        assert_eq!(q.pop_blocking(), None);
+        let empty = WorkQueue::<u32>::new();
+        thread::scope(|s| {
+            let waiter = s.spawn(|| empty.pop_blocking());
+            empty.close();
+            assert_eq!(waiter.join().unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn prune_only_recognizes_thumbnail_names() {
+        assert!(is_thumb_entry("1234abcd5678ef01.smvt".as_ref()));
+        for name in ["notes.txt", "test.smvt", "1234abcd5678ef0z.smvt"] {
+            assert!(!is_thumb_entry(name.as_ref()));
+        }
+    }
+
+    #[test]
+    fn natural_order_handles_unicode_zeroes_and_long_numbers() {
+        assert!(natural_cmp("图2.png", "图002.png").is_lt());
+        assert!(natural_cmp("IMG09", "img10").is_lt());
+        assert!(natural_cmp("图0", "图00").is_lt());
+        assert!(natural_cmp("X123456789012345678901", "x99").is_gt());
+    }
 
     fn noise(n: usize) -> Vec<u32> {
         let mut z = 1u32;
@@ -3134,5 +5279,78 @@ mod tests {
         }
         assert_eq!(q.take_if(|i| i % 2 == 1), [1, 3]);
         assert_eq!((q.pop_blocking(), q.pop_blocking(), q.pop_blocking()), (Some(0), Some(2), Some(4)));
+    }
+
+    #[test]
+    fn remap_indices_after_remove_shifts_tail() {
+        let mut map = HashMap::from([(0, "a"), (1, "b"), (2, "c"), (4, "e")]);
+        remap_map_after_remove(&mut map, 1);
+        assert_eq!(map.get(&0), Some(&"a"));
+        assert_eq!(map.get(&1), Some(&"c"));
+        assert_eq!(map.get(&3), Some(&"e"));
+        assert_eq!(map.len(), 3);
+
+        let mut order = VecDeque::from([0, 2, 1, 4]);
+        remap_deque_after_remove(&mut order, 1);
+        assert_eq!(order, VecDeque::from([0, 1, 3]));
+    }
+
+    #[test]
+    fn fit_rect_no_upscale_keeps_small_images_native_size() {
+        let bounds = Rect { x: 0, y: 0, w: 1000, h: 800 };
+        let (x, y, w, h) = fit_rect_centered_f32(bounds, 128.0, 64.0, false);
+        assert_eq!((w, h), (128.0, 64.0));
+        assert_eq!((x, y), (436.0, 368.0));
+
+        // Large image still downscales to fit
+        let (_, _, lw, lh) = fit_rect_centered_f32(bounds, 2000.0, 1000.0, false);
+        assert_eq!((lw, lh), (1000.0, 500.0));
+
+        // Thumbnails still upscale when allow_upscale = true
+        let (_, _, tw, th) = fit_rect_centered_f32(bounds, 100.0, 100.0, true);
+        assert_eq!((tw, th), (800.0, 800.0));
+    }
+
+    #[test]
+    fn animated_webp_header_detection() {
+        let mut anim = *b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00";
+        assert!(is_animated_webp_header(&anim));
+        anim[20] = 0x10; // alpha only, no animation bit
+        assert!(!is_animated_webp_header(&anim));
+        let static_vp8 = b"RIFF\x00\x00\x00\x00WEBPVP8 \x0a\x00\x00\x00\x02\x00\x00\x00";
+        assert!(!is_animated_webp_header(static_vp8));
+    }
+
+    #[test]
+    fn normalize_delay_clamping() {
+        assert_eq!(
+            normalize_frame_delay(image::Delay::from_numer_denom_ms(0, 1), true),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            normalize_frame_delay(image::Delay::from_numer_denom_ms(10, 1), true),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            normalize_frame_delay(image::Delay::from_numer_denom_ms(50, 1), true),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            normalize_frame_delay(image::Delay::from_numer_denom_ms(10, 1), false),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            normalize_frame_delay(image::Delay::from_numer_denom_ms(33, 1), false),
+            Duration::from_millis(33)
+        );
+    }
+
+    #[test]
+    fn trash_helpers_encode_and_format() {
+        assert_eq!(
+            trash_encode_path(Path::new("/home/shorin/my pic.png")),
+            "/home/shorin/my%20pic.png"
+        );
+        assert_eq!(format_trash_timestamp(0), "1970-01-01T00:00:00");
     }
 }
