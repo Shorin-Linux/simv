@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="simv.svg" width="128" alt="simv logo">
+  <img src="simv.png" width="128" alt="simv logo">
 </p>
 
 # simv
