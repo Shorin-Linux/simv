@@ -904,6 +904,7 @@ struct SavedState {
     width: u32,
     height: u32,
     sidebar_w: u32,
+    show_sidebar: bool,
 }
 
 impl Default for SavedState {
@@ -912,6 +913,7 @@ impl Default for SavedState {
             width: DEFAULT_WIN_W,
             height: DEFAULT_WIN_H,
             sidebar_w: DEFAULT_SIDEBAR_W,
+            show_sidebar: true,
         }
     }
 }
@@ -926,13 +928,14 @@ fn state_file_path() -> Option<PathBuf> {
 }
 
 fn load_state() -> SavedState {
+    state_file_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|content| parse_state(&content))
+        .unwrap_or_default()
+}
+
+fn parse_state(content: &str) -> SavedState {
     let mut state = SavedState::default();
-    let Some(path) = state_file_path() else {
-        return state;
-    };
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return state;
-    };
     for line in content.lines() {
         if let Some((k, v)) = line.split_once('=') {
             if let Ok(val) = v.trim().parse::<u32>() {
@@ -940,6 +943,7 @@ fn load_state() -> SavedState {
                     "width" => state.width = val.clamp(400, 7680),
                     "height" => state.height = val.clamp(300, 4320),
                     "sidebar_w" => state.sidebar_w = val.clamp(MIN_SIDEBAR_W, MAX_SIDEBAR_W),
+                    "show_sidebar" => state.show_sidebar = val != 0,
                     _ => {}
                 }
             }
@@ -955,11 +959,17 @@ fn save_state(state: &SavedState) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let body = format!(
-        "width={}\nheight={}\nsidebar_w={}\n",
-        state.width, state.height, state.sidebar_w
-    );
-    let _ = std::fs::write(path, body);
+    let _ = std::fs::write(path, format_state(state));
+}
+
+fn format_state(state: &SavedState) -> String {
+    format!(
+        "width={}\nheight={}\nsidebar_w={}\nshow_sidebar={}\n",
+        state.width,
+        state.height,
+        state.sidebar_w,
+        u32::from(state.show_sidebar)
+    )
 }
 
 struct GlyphBitmap {
@@ -1573,7 +1583,7 @@ impl SimvApp {
             win_h: saved_state.height,
             scale_factor: 1.0,
             sidebar_w: saved_state.sidebar_w,
-            show_sidebar: true,
+            show_sidebar: saved_state.show_sidebar,
             saved_state,
             theme,
             theme_mtime,
@@ -1963,6 +1973,8 @@ impl SimvApp {
 
     fn toggle_sidebar(&mut self) {
         self.show_sidebar = !self.show_sidebar;
+        self.saved_state.show_sidebar = self.show_sidebar;
+        save_state(&self.saved_state);
         self.dragging_divider = false;
         self.sidebar_gen = self.sidebar_gen.wrapping_add(1);
         self.request_redraw();
@@ -5125,6 +5137,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("simv-{label}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn sidebar_visibility_survives_a_restart() {
+        let mut state = SavedState::default();
+        assert!(state.show_sidebar);
+        state.show_sidebar = false;
+        assert!(!parse_state(&format_state(&state)).show_sidebar);
+        // State files written before this setting existed keep the sidebar open.
+        assert!(parse_state("width=1217\nheight=936\nsidebar_w=238\n").show_sidebar);
     }
 
     #[test]
