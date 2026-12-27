@@ -918,18 +918,28 @@ impl Default for SavedState {
     }
 }
 
+fn state_file_in(xdg_var: &str, home_dir: &str) -> Option<PathBuf> {
+    std::env::var_os(xdg_var)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(home_dir)))
+        .map(|base| base.join("simv").join("state"))
+}
+
 fn state_file_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("simv").join("state"));
-        }
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("simv").join("state"))
+    state_file_in("XDG_CACHE_HOME", ".cache")
+}
+
+/// Where the state lived before it moved to the cache directory.
+fn old_state_file_path() -> Option<PathBuf> {
+    state_file_in("XDG_CONFIG_HOME", ".config")
 }
 
 fn load_state() -> SavedState {
-    state_file_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
+    [state_file_path(), old_state_file_path()]
+        .into_iter()
+        .flatten()
+        .find_map(|path| std::fs::read_to_string(path).ok())
         .map(|content| parse_state(&content))
         .unwrap_or_default()
 }
@@ -959,7 +969,15 @@ fn save_state(state: &SavedState) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, format_state(state));
+    if std::fs::write(&path, format_state(state)).is_err() {
+        return;
+    }
+    if let Some(old) = old_state_file_path().filter(|old| *old != path) {
+        if std::fs::remove_file(&old).is_ok() {
+            // Only goes away when nothing else is in it.
+            let _ = old.parent().map(std::fs::remove_dir);
+        }
+    }
 }
 
 fn format_state(state: &SavedState) -> String {
