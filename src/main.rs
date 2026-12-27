@@ -2,14 +2,15 @@ use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use image::{AnimationDecoder, ImageDecoder};
 use memmap2::Mmap;
 use softbuffer::{Context, Surface};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::ffi::{c_char, c_int, c_ulong, c_void};
+use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -74,11 +75,11 @@ fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
 #[derive(Clone, Copy)]
 struct Theme {
     bg_canvas_rgb: (u8, u8, u8),
-    bg_card_rgb: (u8, u8, u8),
+    /// Matte behind transparent thumbnails; matches the sidebar they sit on.
+    bg_thumb_rgb: (u8, u8, u8),
     bg_canvas: u32,
     bg_sidebar: u32,
     bg_divider: u32,
-    bg_card: u32,
     bg_card_hover: u32,
     bg_card_sel: u32,
     border_sel: u32,
@@ -86,12 +87,14 @@ struct Theme {
     border_dialog: u32,
     text_dialog: (u8, u8, u8),
     text_dialog_muted: (u8, u8, u8),
+    text_dialog_disabled: (u8, u8, u8),
     bg_dialog_btn: u32,
     bg_dialog_btn_hover: u32,
     bg_danger: u32,
     bg_danger_hover: u32,
     border_err: u32,
     bg_thumb_empty: u32,
+    scrollbar: u32,
     text_normal: (u8, u8, u8),
     text_sel: (u8, u8, u8),
     text_muted: (u8, u8, u8),
@@ -102,24 +105,25 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             bg_canvas_rgb: (16, 16, 19),
-            bg_card_rgb: (31, 31, 37),
+            bg_thumb_rgb: (24, 24, 28),
             bg_canvas: rgb(16, 16, 19),
             bg_sidebar: rgb(24, 24, 28),
             bg_divider: rgb(44, 44, 52),
-            bg_card: rgb(31, 31, 37),
-            bg_card_hover: rgb(40, 40, 48),
-            bg_card_sel: rgb(48, 63, 88),
+            bg_card_hover: rgb(36, 36, 42),
+            bg_card_sel: rgb(43, 56, 78),
             border_sel: rgb(106, 162, 245),
             bg_dialog: rgb(28, 32, 36),
             border_dialog: rgb(66, 71, 78),
             text_dialog: (224, 226, 232),
             text_dialog_muted: (150, 154, 162),
+            text_dialog_disabled: (96, 100, 106),
             bg_dialog_btn: rgb(48, 52, 56),
             bg_dialog_btn_hover: rgb(62, 66, 72),
             bg_danger: rgb(48, 52, 56),
             bg_danger_hover: rgb(72, 42, 46),
             border_err: rgb(255, 138, 128),
-            bg_thumb_empty: rgb(20, 20, 24),
+            bg_thumb_empty: rgb(33, 33, 38),
+            scrollbar: rgb(73, 73, 78),
             text_normal: (198, 198, 208),
             text_sel: (242, 246, 255),
             text_muted: (138, 138, 148),
@@ -360,26 +364,13 @@ impl Theme {
             get(&["window_fg_color", "view_fg_color", "theme_fg_color"]).unwrap_or(text_normal);
         let accent = get(&["accent_color", "accent_bg_color", "theme_selected_bg_color"])
             .unwrap_or((106, 162, 245));
-        let mut bg_card_rgb = get(&["card_bg_color", "view_bg_color"]).unwrap_or_else(|| {
-            mix_rgb(bg_sidebar_rgb, text_normal, 0.05)
-        });
-        if bg_card_rgb == bg_sidebar_rgb {
-            bg_card_rgb = mix_rgb(bg_sidebar_rgb, text_normal, 0.05);
-        }
         let bg_divider_rgb = get(&["borders", "sidebar_border_color"])
             .map(|b| mix_rgb(bg_sidebar_rgb, b, 0.65))
             .unwrap_or_else(|| mix_rgb(bg_sidebar_rgb, text_normal, 0.14));
-        let bg_card_hover_rgb = mix_rgb(bg_card_rgb, accent, 0.10);
-        let bg_card_sel_rgb = mix_rgb(bg_card_rgb, accent, 0.22);
-        let luma = (bg_card_rgb.0 as u32 * 299
-            + bg_card_rgb.1 as u32 * 587
-            + bg_card_rgb.2 as u32 * 114)
-            / 1000;
-        let bg_thumb_empty_rgb = if luma < 128 {
-            mix_rgb(bg_card_rgb, (0, 0, 0), 0.20)
-        } else {
-            mix_rgb(bg_card_rgb, (0, 0, 0), 0.06)
-        };
+        let bg_card_hover_rgb = mix_rgb(bg_sidebar_rgb, text_normal, 0.07);
+        let bg_card_sel_rgb = mix_rgb(bg_sidebar_rgb, accent, 0.22);
+        let bg_thumb_empty_rgb = mix_rgb(bg_sidebar_rgb, text_normal, 0.05);
+        let scrollbar_rgb = mix_rgb(bg_sidebar_rgb, text_normal, 0.28);
         let text_muted = mix_rgb(text_normal, bg_canvas_rgb, 0.40);
         let bg_dialog_rgb = get(&[
             "dialog_bg_color",
@@ -411,11 +402,10 @@ impl Theme {
 
         Self {
             bg_canvas_rgb,
-            bg_card_rgb,
+            bg_thumb_rgb: bg_sidebar_rgb,
             bg_canvas: rgb_t(bg_canvas_rgb),
             bg_sidebar: rgb_t(bg_sidebar_rgb),
             bg_divider: rgb_t(bg_divider_rgb),
-            bg_card: rgb_t(bg_card_rgb),
             bg_card_hover: rgb_t(bg_card_hover_rgb),
             bg_card_sel: rgb_t(bg_card_sel_rgb),
             border_sel: rgb_t(accent),
@@ -423,12 +413,14 @@ impl Theme {
             border_dialog: rgb_t(border_dialog_rgb),
             text_dialog,
             text_dialog_muted,
+            text_dialog_disabled: mix_rgb(bg_dialog_rgb, text_dialog, 0.34),
             bg_dialog_btn: rgb_t(bg_dialog_btn_rgb),
             bg_dialog_btn_hover: rgb_t(bg_dialog_btn_hover_rgb),
             bg_danger: rgb_t(bg_danger_rgb),
             bg_danger_hover: rgb_t(bg_danger_hover_rgb),
             border_err: rgb_t(text_err),
             bg_thumb_empty: rgb_t(bg_thumb_empty_rgb),
+            scrollbar: rgb_t(scrollbar_rgb),
             text_normal,
             text_sel,
             text_muted,
@@ -1077,6 +1069,8 @@ fn blend_glyph_channel(fg: u8, bg: u32, a: u32) -> u8 {
 struct FontCache {
     fonts: Vec<LoadedFont>,
     glyphs: HashMap<(usize, u16, u16), GlyphBitmap>,
+    /// Whether a font with menu icons is available; None until a menu is first opened.
+    icons: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1148,7 +1142,66 @@ impl FontCache {
         Self {
             fonts,
             glyphs: HashMap::new(),
+            icons: None,
         }
+    }
+
+    fn has_glyph(&self, c: char) -> bool {
+        self.fonts
+            .iter()
+            .any(|lf| lf.font_ref().is_some_and(|f| f.glyph_id(c).0 != 0))
+    }
+
+    /// Look for an icon font only once a menu needs it, so startup does not pay for the search.
+    fn ensure_icons(&mut self) {
+        if self.icons.is_some() {
+            return;
+        }
+        if !self.has_glyph(ICON_PROBE)
+            && let Some(font) = find_icon_font()
+        {
+            self.fonts.push(font);
+        }
+        self.icons = Some(self.has_glyph(ICON_PROBE));
+    }
+
+    fn measure_text(&self, text: &str, px_size: f32) -> f32 {
+        if self.fonts.is_empty() {
+            return 0.0;
+        }
+        let font_refs: Vec<FontRef<'_>> = self
+            .fonts
+            .iter()
+            .filter_map(|lf| lf.font_ref())
+            .collect();
+        if font_refs.is_empty() {
+            return 0.0;
+        }
+        let scales: Vec<PxScale> = font_refs
+            .iter()
+            .map(|f| em_to_px_scale(f, px_size))
+            .collect();
+        let mut w = 0.0f32;
+        let mut prev: Option<(usize, ab_glyph::GlyphId)> = None;
+        for c in text.chars() {
+            let (fi, gid) = font_refs
+                .iter()
+                .enumerate()
+                .find_map(|(i, f)| {
+                    let g = f.glyph_id(c);
+                    (g.0 != 0).then_some((i, g))
+                })
+                .unwrap_or_else(|| (0, font_refs[0].glyph_id(c)));
+            let sc = font_refs[fi].as_scaled(scales[fi]);
+            if let Some((pfi, pgid)) = prev
+                && pfi == fi
+            {
+                w += sc.kern(pgid, gid);
+            }
+            w += sc.h_advance(gid);
+            prev = Some((fi, gid));
+        }
+        w
     }
 
     fn draw_text_centered(
@@ -1426,7 +1479,6 @@ enum MenuAction {
     SaveAs,
     CopyPath,
     OpenSima,
-    ToggleActualSize,
     ResetView,
     ToggleSidebar,
     ToggleFullscreen,
@@ -1441,9 +1493,11 @@ struct ContextMenu {
 
 struct MenuRow {
     action: MenuAction,
+    icon: &'static str,
     label: &'static str,
     shortcut: &'static str,
     danger: bool,
+    enabled: bool,
     rect: Rect,
 }
 
@@ -1479,6 +1533,8 @@ struct SimvApp {
     current_img: Option<Arc<DecodedImage>>,
     anim_frame: usize,
     anim_next_at: Option<Instant>,
+    /// A frame was requested but not drawn yet. Hidden windows never draw, so timers stop.
+    anim_undrawn: bool,
     load_error: Option<String>,
     loading: bool,
 
@@ -1491,6 +1547,7 @@ struct SimvApp {
     scroll_y: f32,
     cursor_x: f32,
     cursor_y: f32,
+    cursor_icon: Cell<CursorIcon>,
     dragging_canvas: bool,
     dragging_divider: bool,
     last_drag_x: f32,
@@ -1622,6 +1679,7 @@ impl SimvApp {
             current_img: None,
             anim_frame: 0,
             anim_next_at: None,
+            anim_undrawn: false,
             load_error: None,
             loading: false,
             zoom: 1.0,
@@ -1630,6 +1688,7 @@ impl SimvApp {
             scroll_y: 0.0,
             cursor_x: 0.0,
             cursor_y: 0.0,
+            cursor_icon: Cell::new(CursorIcon::Default),
             dragging_canvas: false,
             dragging_divider: false,
             last_drag_x: 0.0,
@@ -1734,6 +1793,7 @@ impl SimvApp {
         if idx >= self.files.len() || self.selected == Some(idx) {
             return;
         }
+        self.context_menu = None;
         self.selected = Some(idx);
         self.activate_image(idx);
         self.ensure_selected_visible();
@@ -1872,11 +1932,11 @@ impl SimvApp {
                 if !self.thumbs.contains_key(&resp.index)
                     && !self.thumb_pending.contains(&resp.index)
                 {
-                    let thumb = img.thumb_source().make_thumb(self.theme.bg_card);
+                    let thumb = img.thumb_source().make_thumb(rgb_t(self.theme.bg_thumb_rgb));
                     if self.stdin_temp.is_none()
                         && let Some(p) = self.files.get(resp.index)
                     {
-                        save_disk_thumb(p, self.theme.bg_card_rgb, &thumb);
+                        save_disk_thumb(p, self.theme.bg_thumb_rgb, &thumb);
                     }
                     if self.thumb_order.len() >= THUMB_CACHE_LIMIT {
                         if let Some(evict) = self.thumb_order.pop_front() {
@@ -1936,8 +1996,53 @@ impl SimvApp {
         }
     }
 
+    fn sync_cursor(&self) {
+        let Some(win) = &self.window else {
+            return;
+        };
+        let icon = if self.delete_confirm.is_some() {
+            if self
+                .delete_dialog_hover(self.cursor_x, self.cursor_y)
+                .is_some()
+            {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }
+        } else if self.context_menu.is_some() {
+            if self
+                .context_menu_hover(self.cursor_x, self.cursor_y)
+                .is_some()
+            {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }
+        } else if self.dragging_divider {
+            CursorIcon::EwResize
+        } else if self.dragging_canvas {
+            CursorIcon::Grabbing
+        } else {
+            let sb_w = self.sidebar_px() as f32;
+            if sb_w > 0.0 && (self.cursor_x - sb_w).abs() <= 4.0 * self.scale_factor as f32 {
+                CursorIcon::EwResize
+            } else if self.cursor_x > sb_w && self.current_img.is_some() {
+                CursorIcon::Grab
+            } else if self.sidebar_item_at(self.cursor_x, self.cursor_y).is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }
+        };
+        // Every call re-uploads the cursor surface, so skip repeats during plain motion.
+        if self.cursor_icon.replace(icon) != icon {
+            win.set_cursor(icon);
+        }
+    }
+
     fn reset_animation(&mut self) {
         self.anim_frame = 0;
+        self.anim_undrawn = false;
         self.anim_next_at = self.current_img.as_ref().and_then(|img| {
             if img.is_animated() {
                 Some(Instant::now() + img.frames[0].delay)
@@ -1956,41 +2061,8 @@ impl SimvApp {
         self.selected.and_then(|i| self.files.get(i).cloned())
     }
 
-    fn canvas_fit_scale(&self) -> f32 {
-        let Some(decoded) = &self.current_img else {
-            return 1.0;
-        };
-        let base_img = decoded.base();
-        let bw = self.win_w as i32;
-        let bh = self.win_h as i32;
-        let sb_w = self.sidebar_px().min(bw - 1).max(0);
-        let canvas_w = if sb_w > 0 { (bw - sb_w - 1).max(1) } else { bw.max(1) };
-        let margin = (10.0 * self.scale_factor as f32).round() as i32;
-        let fit_w = (canvas_w - margin * 2).max(1) as f32;
-        let fit_h = (bh - margin * 2).max(1) as f32;
-        (fit_w / base_img.width.max(1) as f32)
-            .min(fit_h / base_img.height.max(1) as f32)
-            .min(1.0)
-    }
-
     fn reset_view(&mut self) {
         self.zoom = 1.0;
-        self.pan_x = 0.0;
-        self.pan_y = 0.0;
-        self.update_title();
-        self.request_redraw();
-    }
-
-    fn toggle_actual_size(&mut self) {
-        if self.current_img.is_none() {
-            return;
-        }
-        let fit_scale = self.canvas_fit_scale();
-        if fit_scale < 0.999 && (self.zoom - 1.0).abs() < 0.02 {
-            self.zoom = (1.0 / fit_scale).clamp(MIN_ZOOM, MAX_ZOOM);
-        } else {
-            self.zoom = 1.0;
-        }
         self.pan_x = 0.0;
         self.pan_y = 0.0;
         self.update_title();
@@ -2151,46 +2223,93 @@ impl SimvApp {
         let pad_y = (6.0 * scale).round() as i32;
         let row_h = (32.0 * scale).round() as i32;
         let sep_h = (9.0 * scale).round() as i32;
-        let menu_w = (224.0 * scale).round() as i32;
+        let menu_w = (232.0 * scale).round() as i32;
 
-        let is_actual = self.canvas_fit_scale() < 0.999 && (self.zoom - 1.0).abs() >= 0.02;
         let is_fullscreen = self
             .window
             .as_ref()
             .and_then(|w| w.fullscreen())
             .is_some();
+        let has_file = self.selected.is_some();
+        let has_img = self.current_img.is_some();
+        let nf = self.fonts.icons == Some(true);
+        let pick_icon = |nerd: &'static str, uni: &'static str| if nf { nerd } else { uni };
 
         enum Entry {
-            Item(MenuAction, &'static str, &'static str, bool),
+            Item(MenuAction, &'static str, &'static str, &'static str, bool, bool),
             Sep,
         }
         let entries = [
-            Entry::Item(MenuAction::CopyImage, "复制图片", "y", false),
-            Entry::Item(MenuAction::SaveAs, "另存为", "s", false),
-            Entry::Item(MenuAction::CopyPath, "复制文件路径", "", false),
-            Entry::Item(MenuAction::OpenSima, "用 sima 标注", "e", false),
+            Entry::Item(
+                MenuAction::CopyImage,
+                pick_icon("\u{F018F}", "⧉"),
+                "复制图片",
+                "y",
+                false,
+                has_img,
+            ),
+            Entry::Item(
+                MenuAction::SaveAs,
+                pick_icon("\u{F0193}", "⤓"),
+                "另存为",
+                "s",
+                false,
+                has_file,
+            ),
+            Entry::Item(
+                MenuAction::CopyPath,
+                pick_icon("\u{F0339}", "⎘"),
+                "复制文件路径",
+                "c",
+                false,
+                has_file,
+            ),
+            Entry::Item(
+                MenuAction::OpenSima,
+                pick_icon("\u{F03EB}", "✎"),
+                "用 sima 标注",
+                "e",
+                false,
+                has_file,
+            ),
             Entry::Sep,
             Entry::Item(
-                MenuAction::ToggleActualSize,
-                if is_actual { "适应窗口" } else { "1:1 原始大小" },
-                "1",
+                MenuAction::ResetView,
+                pick_icon("\u{F0450}", "↺"),
+                "复位视图",
+                "r",
                 false,
+                has_img,
             ),
-            Entry::Item(MenuAction::ResetView, "复位视图", "r", false),
             Entry::Item(
                 MenuAction::ToggleSidebar,
+                pick_icon("\u{F10AA}", "◧"),
                 if self.show_sidebar { "隐藏侧边栏" } else { "显示侧边栏" },
                 "b",
                 false,
+                true,
             ),
             Entry::Item(
                 MenuAction::ToggleFullscreen,
+                if is_fullscreen {
+                    pick_icon("\u{F0294}", "⤢")
+                } else {
+                    pick_icon("\u{F0293}", "⛶")
+                },
                 if is_fullscreen { "退出全屏" } else { "全屏" },
                 "f",
                 false,
+                true,
             ),
             Entry::Sep,
-            Entry::Item(MenuAction::Trash, "移至回收站", "d", true),
+            Entry::Item(
+                MenuAction::Trash,
+                pick_icon("\u{F0A7A}", "✕"),
+                "移至回收站",
+                "d",
+                true,
+                has_file,
+            ),
         ];
 
         let content_h: i32 = entries
@@ -2218,12 +2337,14 @@ impl SimvApp {
         let mut y = by + pad_y;
         for e in entries {
             match e {
-                Entry::Item(action, label, shortcut, danger) => {
+                Entry::Item(action, icon, label, shortcut, danger, enabled) => {
                     rows.push(MenuRow {
                         action,
+                        icon,
                         label,
                         shortcut,
                         danger,
+                        enabled,
                         rect: Rect {
                             x: bx + pad_x,
                             y,
@@ -2252,7 +2373,7 @@ impl SimvApp {
         layout
             .rows
             .iter()
-            .find(|r| r.rect.contains(px, py))
+            .find(|r| r.enabled && r.rect.contains(px, py))
             .map(|r| r.action)
     }
 
@@ -2263,7 +2384,6 @@ impl SimvApp {
             MenuAction::SaveAs => self.save_current_as(),
             MenuAction::CopyPath => self.copy_current_path(),
             MenuAction::OpenSima => self.open_in_sima(),
-            MenuAction::ToggleActualSize => self.toggle_actual_size(),
             MenuAction::ResetView => self.reset_view(),
             MenuAction::ToggleSidebar => self.toggle_sidebar(),
             MenuAction::ToggleFullscreen => self.toggle_fullscreen(),
@@ -2302,9 +2422,13 @@ impl SimvApp {
         let gap_2 = (20.0 * scale).round() as i32;
 
         let desired_h = pad + title_h + gap_1 + hint_h + gap_2 + btn_h + pad;
+        let min_w = (260.0 * scale).round() as i32;
+        let min_h = (130.0 * scale).round() as i32;
+        let min_inner_w = (40.0 * scale).round() as i32;
+        let min_cancel_w = (56.0 * scale).round() as i32;
         let box_w = (440.0 * scale).round() as i32;
-        let box_w = box_w.min((bw - pad * 2).max(260)).max(260.min(bw));
-        let box_h = desired_h.min((bh - pad * 2).max(130)).max(130.min(bh));
+        let box_w = box_w.min((bw - pad * 2).max(min_w)).max(min_w.min(bw));
+        let box_h = desired_h.min((bh - pad * 2).max(min_h)).max(min_h.min(bh));
         let bx = (bw - box_w) / 2;
         let by = (bh - box_h) / 2;
         let box_rect = Rect {
@@ -2314,10 +2438,13 @@ impl SimvApp {
             h: box_h,
         };
 
-        let inner_w = (box_w - pad * 2).max(40);
+        let inner_w = (box_w - pad * 2).max(min_inner_w);
         let btn_gap = (10.0 * scale).round() as i32;
         let del_w = (116.0 * scale).round().min((inner_w as f32) * 0.55) as i32;
-        let cancel_w = (82.0 * scale).round().min((inner_w - del_w - btn_gap).max(56) as f32) as i32;
+        let cancel_w = (82.0 * scale)
+            .round()
+            .min((inner_w - del_w - btn_gap).max(min_cancel_w) as f32)
+            as i32;
 
         let title_rect = Rect {
             x: bx + pad,
@@ -2366,16 +2493,24 @@ impl SimvApp {
     }
 
     fn prompt_delete(&mut self) {
+        self.context_menu = None;
         let Some(idx) = self.selected else {
             return;
         };
         let Some(path) = self.files.get(idx).cloned() else {
             return;
         };
+        if self.stdin_temp.as_ref().is_some_and(|t| t.0 == path) {
+            self.context_menu = None;
+            self.sync_cursor();
+            self.show_toast("标准输入临时图片无法移至回收站");
+            return;
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        self.context_menu = None;
         self.dragging_canvas = false;
         self.dragging_divider = false;
         self.delete_confirm = Some(DeleteConfirm {
@@ -2385,6 +2520,7 @@ impl SimvApp {
             focus_delete: true,
             error: None,
         });
+        self.sync_cursor();
         self.request_redraw();
     }
 
@@ -2407,6 +2543,7 @@ impl SimvApp {
             self.files.iter().position(|p| p == &dlg.path)
         };
         let Some(idx) = remove_idx else {
+            self.sync_cursor();
             self.request_redraw();
             return;
         };
@@ -2443,6 +2580,7 @@ impl SimvApp {
             self.ensure_selected_visible();
         }
         self.update_title();
+        self.sync_cursor();
         self.request_redraw();
     }
 
@@ -2464,7 +2602,7 @@ impl SimvApp {
             let hovered = layout
                 .rows
                 .iter()
-                .find(|r| r.rect.contains(self.cursor_x, self.cursor_y))
+                .find(|r| r.enabled && r.rect.contains(self.cursor_x, self.cursor_y))
                 .map(|r| r.action);
             (layout, hovered)
         });
@@ -2474,6 +2612,7 @@ impl SimvApp {
             .filter(|(_, exp)| Instant::now() < *exp)
             .map(|(msg, _)| msg.clone());
 
+        let max_scroll = self.max_scroll();
         let (Some(win), Some(surface)) = (&self.window, &mut self.surface) else {
             return;
         };
@@ -2546,7 +2685,7 @@ impl SimvApp {
                                 session: self.session,
                                 index: idx,
                                 path: self.files[idx].clone(),
-                                bg: theme.bg_card_rgb,
+                                bg: theme.bg_thumb_rgb,
                             },
                             MAX_THUMB_QUEUE,
                         ) {
@@ -2592,20 +2731,12 @@ impl SimvApp {
                         } else if hovered_idx == Some(idx) {
                             theme.bg_card_hover
                         } else {
-                            theme.bg_card
+                            theme.bg_sidebar
                         };
-                        fill_rect(&mut self.sidebar_buf, sb_w, bh, card, bg);
-                        if is_sel {
-                            stroke_rect(
-                                &mut self.sidebar_buf,
-                                sb_w,
-                                bh,
-                                card,
-                                theme.border_sel,
-                                (1.5 * scale).round().max(1.0) as i32,
-                            );
+                        if bg != theme.bg_sidebar {
+                            fill_rounded_rect(&mut self.sidebar_buf, sb_w, bh, card, 10.0 * scale, bg);
                         }
-                        let inner_pad = (5.0 * scale).round() as i32;
+                        let inner_pad = (6.0 * scale).round() as i32;
                         let thumb_box = Rect {
                             x: card.x + inner_pad,
                             y: card.y + inner_pad,
@@ -2613,7 +2744,9 @@ impl SimvApp {
                             h: (thumb_h - inner_pad).max(4),
                         };
                         if let Some(Some(thumb)) = self.thumbs.get(&idx) {
-                            let dst = fit_rect_centered_i32(thumb_box, thumb.width, thumb.height);
+                            // Thumbnails below the cache size are the whole image: do not blow icons up.
+                            let small = thumb.width.max(thumb.height) < THUMB_MAX_DIM;
+                            let dst = fit_rect_centered_i32(thumb_box, thumb.width, thumb.height, !small);
                             blit_scaled_fast(
                                 &mut self.sidebar_buf,
                                 sb_w,
@@ -2623,14 +2756,27 @@ impl SimvApp {
                                 thumb_box,
                                 true,
                             );
+                            round_corners(&mut self.sidebar_buf, sb_w, bh, dst, 5.0 * scale, bg);
                         } else {
-                            fill_rect(
+                            fill_rounded_rect(
                                 &mut self.sidebar_buf,
                                 sb_w,
                                 bh,
                                 thumb_box,
+                                5.0 * scale,
                                 theme.bg_thumb_empty,
                             );
+                            if self.thumbs.contains_key(&idx) {
+                                self.fonts.draw_text_centered(
+                                    &mut self.sidebar_buf,
+                                    sb_w,
+                                    bh,
+                                    thumb_box,
+                                    "无法预览",
+                                    11.5 * scale,
+                                    theme.text_muted,
+                                );
+                            }
                         }
                         let label_rect = Rect {
                             x: card.x + inner_pad,
@@ -2649,9 +2795,21 @@ impl SimvApp {
                             label_rect,
                             &name,
                             11.5 * scale,
-                            if is_sel { theme.text_sel } else { theme.text_normal },
+                            if is_sel { theme.text_sel } else { theme.text_muted },
                         );
                     }
+                }
+                if max_scroll > 0.0 {
+                    let inset = 3.0 * scale;
+                    let track = bh as f32 - inset * 2.0;
+                    let len = (track * bh as f32 / (bh as f32 + max_scroll)).max(24.0 * scale);
+                    let bar = Rect {
+                        x: sb_w - (5.0 * scale).round() as i32,
+                        y: (inset + (track - len) * (self.scroll_y / max_scroll)).round() as i32,
+                        w: (3.0 * scale).round().max(2.0) as i32,
+                        h: len.round() as i32,
+                    };
+                    fill_rounded_rect(&mut self.sidebar_buf, sb_w, bh, bar, 2.0 * scale, theme.scrollbar);
                 }
                 self.sidebar_key = key;
             }
@@ -2694,15 +2852,35 @@ impl SimvApp {
             let bilinear = self.zoom < 4.0;
             blit_scaled_fast(&mut buffer, bw, bh, mip, dst, canvas, bilinear);
         } else if let Some(err) = &self.load_error {
-            let msg = format!("无法加载图片: {err}");
+            // Decoders append fallback details in parentheses; the first reason is enough here.
+            let reason = err.lines().next().unwrap_or_default();
+            let reason = reason.split(" (").next().unwrap_or(reason);
+            let w = ((520.0 * scale) as i32).min(canvas.w - (32.0 * scale) as i32).max(1);
+            let line_h = (26.0 * scale).round() as i32;
+            let mut line = Rect {
+                x: canvas.x + (canvas.w - w) / 2,
+                y: canvas.y + canvas.h / 2 - line_h,
+                w,
+                h: line_h,
+            };
             self.fonts.draw_text_centered(
                 &mut buffer,
                 bw,
                 bh,
-                canvas,
-                &msg,
-                14.0 * scale,
-                theme.text_err,
+                line,
+                "无法打开这张图片",
+                15.0 * scale,
+                theme.text_normal,
+            );
+            line.y += line_h;
+            self.fonts.draw_text_centered(
+                &mut buffer,
+                bw,
+                bh,
+                line,
+                reason,
+                12.5 * scale,
+                theme.text_muted,
             );
         } else if self.loading {
             self.fonts.draw_text_centered(
@@ -2710,7 +2888,7 @@ impl SimvApp {
                 bw,
                 bh,
                 canvas,
-                "加载中...",
+                "加载中…",
                 14.0 * scale,
                 theme.text_muted,
             );
@@ -2737,14 +2915,14 @@ impl SimvApp {
             stroke_rounded_rect(&mut buffer, bw, bh, layout.box_rect, card_r, 1.0 * scale, theme.border_dialog);
 
             let short_name = truncate_middle(&dlg.name, 22);
-            let title = format!("将“{short_name}”移到回收站？");
+            let title = format!("将“{short_name}”移至回收站？");
             self.fonts.draw_text_left(
                 &mut buffer,
                 bw,
                 bh,
                 layout.title_rect,
                 &title,
-                18.0 * scale,
+                15.5 * scale,
                 theme.text_dialog,
             );
 
@@ -2758,7 +2936,7 @@ impl SimvApp {
                 bh,
                 layout.hint_rect,
                 hint_text,
-                14.5 * scale,
+                13.5 * scale,
                 hint_color,
             );
 
@@ -2787,7 +2965,7 @@ impl SimvApp {
                 bh,
                 layout.btn_cancel,
                 "取消",
-                14.5 * scale,
+                13.5 * scale,
                 theme.text_dialog,
             );
 
@@ -2815,8 +2993,8 @@ impl SimvApp {
                 bw,
                 bh,
                 layout.btn_delete,
-                "移到回收站",
-                14.5 * scale,
+                "移至回收站",
+                13.5 * scale,
                 theme.text_err,
             );
         }
@@ -2858,8 +3036,10 @@ impl SimvApp {
                 );
             }
             let text_pad = (10.0 * scale).round() as i32;
+            let icon_w = (18.0 * scale).round() as i32;
+            let icon_gap = (8.0 * scale).round() as i32;
             for row in &layout.rows {
-                let is_hover = hovered == Some(row.action);
+                let is_hover = row.enabled && hovered == Some(row.action);
                 if is_hover {
                     let bg = if row.danger {
                         theme.bg_danger_hover
@@ -2868,17 +3048,43 @@ impl SimvApp {
                     };
                     fill_rounded_rect(&mut buffer, bw, bh, row.rect, row_r, bg);
                 }
-                let label_rect = Rect {
+                let icon_rect = Rect {
                     x: row.rect.x + text_pad,
                     y: row.rect.y,
-                    w: (row.rect.w - text_pad * 2).max(10),
+                    w: icon_w,
                     h: row.rect.h,
                 };
-                let label_color = if row.danger {
+                let label_rect = Rect {
+                    x: row.rect.x + text_pad + icon_w + icon_gap,
+                    y: row.rect.y,
+                    w: (row.rect.w - text_pad * 2 - icon_w - icon_gap).max(10),
+                    h: row.rect.h,
+                };
+                let label_color = if !row.enabled {
+                    theme.text_dialog_disabled
+                } else if row.danger {
                     theme.text_err
                 } else {
                     theme.text_dialog
                 };
+                let icon_color = if !row.enabled {
+                    theme.text_dialog_disabled
+                } else if row.danger {
+                    theme.text_err
+                } else if is_hover {
+                    theme.text_dialog
+                } else {
+                    theme.text_dialog_muted
+                };
+                self.fonts.draw_text_centered(
+                    &mut buffer,
+                    bw,
+                    bh,
+                    icon_rect,
+                    row.icon,
+                    14.5 * scale,
+                    icon_color,
+                );
                 self.fonts.draw_text_left(
                     &mut buffer,
                     bw,
@@ -2896,7 +3102,7 @@ impl SimvApp {
                         label_rect,
                         row.shortcut,
                         12.0 * scale,
-                        theme.text_dialog_muted,
+                        if row.enabled { theme.text_dialog_muted } else { theme.text_dialog_disabled },
                     );
                 }
             }
@@ -2904,8 +3110,14 @@ impl SimvApp {
 
         if let Some(msg) = toast_text {
             let toast_h = (34.0 * scale).round() as i32;
-            let approx_w = ((msg.chars().count() as f32 * 14.0 + 36.0) * scale).round() as i32;
-            let toast_w = approx_w.clamp((110.0 * scale).round() as i32, (canvas.w - 24).max(110));
+            let text_w = self.fonts.measure_text(&msg, 13.5 * scale);
+            let desired_w = (text_w + 34.0 * scale).ceil() as i32;
+            let min_toast_w = (96.0 * scale).round() as i32;
+            let toast_margin = (24.0 * scale).round() as i32;
+            let max_toast_w = (canvas.w - toast_margin)
+                .max(min_toast_w)
+                .min(canvas.w.max(1));
+            let toast_w = desired_w.clamp(min_toast_w.min(max_toast_w), max_toast_w);
             let toast_rect = Rect {
                 x: canvas.x + (canvas.w - toast_w) / 2,
                 y: (bh - toast_h - (22.0 * scale).round() as i32).max(8),
@@ -3032,7 +3244,9 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 self.modifiers = mods.state();
             }
             WindowEvent::Focused(false) => {
+                self.modifiers = ModifiersState::empty();
                 if self.context_menu.take().is_some() {
+                    self.sync_cursor();
                     self.request_redraw();
                 }
             }
@@ -3040,8 +3254,40 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 let mtime = gtk_css_mtime();
                 if mtime != self.theme_mtime {
                     self.theme_mtime = mtime;
+                    let old_canvas = self.theme.bg_canvas_rgb;
+                    let old_card = self.theme.bg_thumb_rgb;
                     self.theme = Theme::load_gtk();
+                    if self.theme.bg_canvas_rgb != old_canvas
+                        || self.theme.bg_thumb_rgb != old_card
+                    {
+                        self.session = self.session.wrapping_add(1);
+                        self.full_queue.clear();
+                        self.thumb_queue.clear();
+                        self.full_cache.clear();
+                        self.full_order.clear();
+                        self.full_pending.clear();
+                        self.thumbs.clear();
+                        self.thumb_order.clear();
+                        self.thumb_pending.clear();
+                        if let Some(idx) = self.selected {
+                            self.activate_image(idx);
+                        }
+                    }
                     self.sidebar_gen = self.sidebar_gen.wrapping_add(1);
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                // Nothing stays lit once the pointer is elsewhere.
+                let lit = if self.delete_confirm.is_some() {
+                    self.delete_dialog_hover(self.cursor_x, self.cursor_y).is_some()
+                } else if self.context_menu.is_some() {
+                    self.context_menu_hover(self.cursor_x, self.cursor_y).is_some()
+                } else {
+                    self.sidebar_item_at(self.cursor_x, self.cursor_y).is_some()
+                };
+                (self.cursor_x, self.cursor_y) = (-1.0, -1.0);
+                if lit {
                     self.request_redraw();
                 }
             }
@@ -3051,13 +3297,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                     self.cursor_x = position.x as f32;
                     self.cursor_y = position.y as f32;
                     let cur_hover = self.delete_dialog_hover(self.cursor_x, self.cursor_y);
-                    if let Some(win) = &self.window {
-                        win.set_cursor(if cur_hover.is_some() {
-                            CursorIcon::Pointer
-                        } else {
-                            CursorIcon::Default
-                        });
-                    }
+                    self.sync_cursor();
                     if cur_hover != prev_hover {
                         self.request_redraw();
                     }
@@ -3068,13 +3308,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                     self.cursor_x = position.x as f32;
                     self.cursor_y = position.y as f32;
                     let cur_hover = self.context_menu_hover(self.cursor_x, self.cursor_y);
-                    if let Some(win) = &self.window {
-                        win.set_cursor(if cur_hover.is_some() {
-                            CursorIcon::Pointer
-                        } else {
-                            CursorIcon::Default
-                        });
-                    }
+                    self.sync_cursor();
                     if cur_hover != prev_hover {
                         self.request_redraw();
                     }
@@ -3101,19 +3335,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                     return;
                 }
 
-                let sb_w = self.sidebar_px() as f32;
-                if let Some(win) = &self.window {
-                    if sb_w > 0.0 && (self.cursor_x - sb_w).abs() <= 4.0 * self.scale_factor as f32 {
-                        win.set_cursor(CursorIcon::EwResize);
-                    } else if self.cursor_x > sb_w && self.current_img.is_some() {
-                        win.set_cursor(CursorIcon::Grab);
-                    } else if self.sidebar_item_at(self.cursor_x, self.cursor_y).is_some() {
-                        win.set_cursor(CursorIcon::Pointer);
-                    } else {
-                        win.set_cursor(CursorIcon::Default);
-                    }
-                }
-
+                self.sync_cursor();
                 if self.sidebar_item_at(self.cursor_x, self.cursor_y) != prev_hover {
                     self.request_redraw();
                 }
@@ -3129,13 +3351,12 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 if let Some(idx) = self.sidebar_item_at(self.cursor_x, self.cursor_y) {
                     self.select(idx);
                 }
+                self.fonts.ensure_icons();
                 self.context_menu = Some(ContextMenu {
                     x: self.cursor_x,
                     y: self.cursor_y,
                 });
-                if let Some(win) = &self.window {
-                    win.set_cursor(CursorIcon::Default);
-                }
+                self.sync_cursor();
                 self.request_redraw();
             }
             WindowEvent::MouseInput {
@@ -3152,6 +3373,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                             || !layout.box_rect.contains(self.cursor_x, self.cursor_y)
                         {
                             self.delete_confirm = None;
+                            self.sync_cursor();
                             self.request_redraw();
                         }
                     }
@@ -3163,6 +3385,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                             self.run_menu_action(action);
                         } else {
                             self.context_menu = None;
+                            self.sync_cursor();
                             self.request_redraw();
                         }
                     }
@@ -3202,9 +3425,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                                 self.dragging_canvas = true;
                                 self.last_drag_x = self.cursor_x;
                                 self.last_drag_y = self.cursor_y;
-                                if let Some(win) = &self.window {
-                                    win.set_cursor(CursorIcon::Grabbing);
-                                }
+                                self.sync_cursor();
                             }
                         }
                     }
@@ -3214,13 +3435,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                         }
                         self.dragging_divider = false;
                         self.dragging_canvas = false;
-                        if let Some(win) = &self.window {
-                            if self.cursor_x > sb_w && self.current_img.is_some() {
-                                win.set_cursor(CursorIcon::Grab);
-                            } else {
-                                win.set_cursor(CursorIcon::Default);
-                            }
-                        }
+                        self.sync_cursor();
                     }
                 }
             }
@@ -3264,15 +3479,20 @@ impl ApplicationHandler<UserEvent> for SimvApp {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if self.delete_confirm.is_some() {
+                    if event.repeat {
+                        return;
+                    }
                     match event.logical_key {
                         Key::Named(NamedKey::Escape) => {
                             self.delete_confirm = None;
+                            self.sync_cursor();
                             self.request_redraw();
                         }
                         Key::Character(ref s)
                             if s.eq_ignore_ascii_case("n") || s.eq_ignore_ascii_case("q") =>
                         {
                             self.delete_confirm = None;
+                            self.sync_cursor();
                             self.request_redraw();
                         }
                         Key::Named(
@@ -3304,6 +3524,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                                 self.confirm_delete();
                             } else {
                                 self.delete_confirm = None;
+                                self.sync_cursor();
                                 self.request_redraw();
                             }
                         }
@@ -3311,9 +3532,29 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                     }
                     return;
                 }
+                let no_mods = !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.super_key();
+                // A held key should browse, not launch editors or clipboard helpers 25 times a second.
+                let browses = match &event.logical_key {
+                    Key::Named(
+                        NamedKey::ArrowUp
+                        | NamedKey::ArrowDown
+                        | NamedKey::ArrowLeft
+                        | NamedKey::ArrowRight,
+                    ) => true,
+                    Key::Character(s) => {
+                        s.eq_ignore_ascii_case("j") || s.eq_ignore_ascii_case("k")
+                    }
+                    _ => false,
+                };
+                if event.repeat && !browses {
+                    return;
+                }
                 match event.logical_key {
                     Key::Named(NamedKey::Escape) => {
                         if self.context_menu.take().is_some() {
+                            self.sync_cursor();
                             self.request_redraw();
                             return;
                         }
@@ -3330,47 +3571,50 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                         self.context_menu = None;
                         self.copy_current_image();
                     }
-                    Key::Character(ref s) if s.eq_ignore_ascii_case("y") => {
+                    Key::Character(ref s) if no_mods && s.eq_ignore_ascii_case("y") => {
                         self.context_menu = None;
                         self.copy_current_image();
                     }
-                    Key::Character(ref s) if s.eq_ignore_ascii_case("s") => {
+                    Key::Character(ref s) if no_mods && s.eq_ignore_ascii_case("s") => {
                         self.context_menu = None;
                         self.save_current_as();
                     }
-                    Key::Character(ref s) if s.eq_ignore_ascii_case("e") => {
+                    Key::Character(ref s) if no_mods && s.eq_ignore_ascii_case("c") => {
+                        self.context_menu = None;
+                        self.copy_current_path();
+                    }
+                    Key::Character(ref s) if no_mods && s.eq_ignore_ascii_case("e") => {
                         self.context_menu = None;
                         self.open_in_sima();
                     }
-                    Key::Character(ref s) if s == "1" => {
-                        self.context_menu = None;
-                        self.toggle_actual_size();
-                    }
-                    Key::Character(ref s) if s.eq_ignore_ascii_case("b") => {
+                    Key::Character(ref s) if no_mods && s.eq_ignore_ascii_case("b") => {
                         self.context_menu = None;
                         self.toggle_sidebar();
                     }
-                    Key::Character(ref s) if s.eq_ignore_ascii_case("f") => {
+                    Key::Character(ref s) if no_mods && s.eq_ignore_ascii_case("f") => {
                         self.context_menu = None;
                         self.toggle_fullscreen();
                     }
-                    Key::Character(ref s) if s == "0" || s.eq_ignore_ascii_case("r") => {
+                    Key::Character(ref s) if no_mods && s.eq_ignore_ascii_case("r") => {
                         self.context_menu = None;
                         self.reset_view();
                     }
                     Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => {
+                        self.context_menu = None;
                         if !self.files.is_empty() {
                             let idx = self.selected.map(|i| (i + 1) % self.files.len()).unwrap_or(0);
                             self.select(idx);
                         }
                     }
-                    Key::Character(ref s) if s.eq_ignore_ascii_case("j") => {
+                    Key::Character(ref s) if no_mods && s.eq_ignore_ascii_case("j") => {
+                        self.context_menu = None;
                         if !self.files.is_empty() {
                             let idx = self.selected.map(|i| (i + 1) % self.files.len()).unwrap_or(0);
                             self.select(idx);
                         }
                     }
                     Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => {
+                        self.context_menu = None;
                         if !self.files.is_empty() {
                             let len = self.files.len();
                             let idx = self
@@ -3380,7 +3624,8 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                             self.select(idx);
                         }
                     }
-                    Key::Character(ref s) if s.eq_ignore_ascii_case("k") => {
+                    Key::Character(ref s) if no_mods && s.eq_ignore_ascii_case("k") => {
+                        self.context_menu = None;
                         if !self.files.is_empty() {
                             let len = self.files.len();
                             let idx = self
@@ -3390,7 +3635,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                             self.select(idx);
                         }
                     }
-                    Key::Character(ref s) if s.eq_ignore_ascii_case("d") => {
+                    Key::Character(ref s) if no_mods && s.eq_ignore_ascii_case("d") => {
                         self.prompt_delete();
                     }
                     Key::Named(NamedKey::Delete) => {
@@ -3400,6 +3645,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                self.anim_undrawn = false;
                 self.poll_workers();
                 self.render();
             }
@@ -3429,7 +3675,8 @@ impl ApplicationHandler<UserEvent> for SimvApp {
             let mut next_at = self
                 .anim_next_at
                 .unwrap_or_else(|| now + img.frames[0].delay);
-            if now >= next_at {
+            if !self.anim_undrawn && now >= next_at {
+                self.anim_undrawn = true;
                 let mut steps = 0;
                 while now >= next_at && steps < img.frames.len() {
                     self.anim_frame = (self.anim_frame + 1) % img.frames.len();
@@ -3442,10 +3689,9 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 }
             }
             self.anim_next_at = Some(next_at);
-            wake_at = Some(match wake_at {
-                Some(w) => w.min(next_at),
-                None => next_at,
-            });
+            if !self.anim_undrawn {
+                wake_at = Some(wake_at.map_or(next_at, |w| w.min(next_at)));
+            }
         } else {
             self.anim_next_at = None;
         }
@@ -3547,6 +3793,21 @@ fn find_sima_binary() -> Option<PathBuf> {
     None
 }
 
+const ICON_PROBE: char = '\u{F018F}';
+
+fn find_icon_font() -> Option<LoadedFont> {
+    let pattern = format!(":charset={:x}", ICON_PROBE as u32);
+    let out = Command::new("fc-match")
+        .args(["-f", "%{index}\t%{file}", &pattern])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (index, path) = text.split_once('\t')?;
+    // fc-match always answers, even when no font covers the character.
+    LoadedFont::load(path, index.parse().ok()?)
+        .filter(|lf| lf.font_ref().is_some_and(|f| f.glyph_id(ICON_PROBE).0 != 0))
+}
+
 fn fill_rect(buf: &mut [u32], bw: i32, bh: i32, r: Rect, color: u32) {
     let x0 = r.x.max(0);
     let y0 = r.y.max(0);
@@ -3633,6 +3894,22 @@ fn fill_rounded_rect(buf: &mut [u32], bw: i32, bh: i32, r: Rect, radius: f32, co
             if a > 0.0 {
                 buf[row_off + x as usize] = blend_px(buf[row_off + x as usize], color, a);
             }
+        }
+    }
+}
+
+/// Paint everything outside the rounded shape back to `bg`, touching only the corners.
+fn round_corners(buf: &mut [u32], bw: i32, bh: i32, r: Rect, radius: f32, bg: u32) {
+    let rad = radius.min(r.w as f32 * 0.5).min(r.h as f32 * 0.5).max(0.0);
+    let cr = rad.ceil() as i32;
+    for y in (r.y..r.y + cr).chain(r.y + r.h - cr..r.y + r.h) {
+        for x in (r.x..r.x + cr).chain(r.x + r.w - cr..r.x + r.w) {
+            if x < 0 || y < 0 || x >= bw || y >= bh {
+                continue;
+            }
+            let d = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, r, rad);
+            let px = &mut buf[(y * bw + x) as usize];
+            *px = blend_px(*px, bg, (d + 0.5).clamp(0.0, 1.0));
         }
     }
 }
@@ -3788,6 +4065,62 @@ fn format_trash_timestamp(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}")
 }
 
+#[repr(C)]
+struct LibcTm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    tm_gmtoff: isize,
+    tm_zone: *const u8,
+}
+
+#[cfg(target_env = "gnu")]
+const M_MMAP_THRESHOLD: c_int = -3;
+#[cfg(target_env = "gnu")]
+unsafe extern "C" {
+    fn mallopt(param: c_int, value: c_int) -> c_int;
+}
+
+unsafe extern "C" {
+    fn localtime_r(timep: *const i64, result: *mut LibcTm) -> *mut LibcTm;
+}
+
+fn format_local_trash_timestamp(secs: u64) -> String {
+    let Ok(time_t) = i64::try_from(secs) else {
+        return format_trash_timestamp(secs);
+    };
+    let mut tm = LibcTm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    let ptr = unsafe { localtime_r(&time_t, &mut tm) };
+    if ptr.is_null() {
+        return format_trash_timestamp(secs);
+    }
+    let y = tm.tm_year + 1900;
+    let m = tm.tm_mon + 1;
+    let d = tm.tm_mday;
+    let hh = tm.tm_hour;
+    let mm = tm.tm_min;
+    let ss = tm.tm_sec;
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}")
+}
+
 fn move_to_trash(path: &Path) -> std::io::Result<()> {
     let trash_dir = xdg_trash_dir().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "无法确定回收站目录")
@@ -3854,7 +4187,7 @@ fn move_to_trash_in(path: &Path, trash_dir: &Path) -> std::io::Result<()> {
     let info_body = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
         trash_encode_path(&abs_path),
-        format_trash_timestamp(now),
+        format_local_trash_timestamp(now),
     );
     if let Err(e) = info_file.write_all(info_body.as_bytes()) {
         let _ = std::fs::remove_file(&info_path);
@@ -3892,35 +4225,6 @@ fn move_to_trash_in(path: &Path, trash_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn stroke_rect(buf: &mut [u32], bw: i32, bh: i32, r: Rect, color: u32, t: i32) {
-    fill_rect(buf, bw, bh, Rect { x: r.x, y: r.y, w: r.w, h: t }, color);
-    fill_rect(
-        buf,
-        bw,
-        bh,
-        Rect {
-            x: r.x,
-            y: r.y + r.h - t,
-            w: r.w,
-            h: t,
-        },
-        color,
-    );
-    fill_rect(buf, bw, bh, Rect { x: r.x, y: r.y, w: t, h: r.h }, color);
-    fill_rect(
-        buf,
-        bw,
-        bh,
-        Rect {
-            x: r.x + r.w - t,
-            y: r.y,
-            w: t,
-            h: r.h,
-        },
-        color,
-    );
-}
-
 fn fit_rect_centered_f32(
     bounds: Rect,
     cw: f32,
@@ -3946,8 +4250,8 @@ fn fit_rect_centered_f32(
     (x, y, w, h)
 }
 
-fn fit_rect_centered_i32(bounds: Rect, cw: u32, ch: u32) -> Rect {
-    let (x, y, w, h) = fit_rect_centered_f32(bounds, cw as f32, ch as f32, true);
+fn fit_rect_centered_i32(bounds: Rect, cw: u32, ch: u32, allow_upscale: bool) -> Rect {
+    let (x, y, w, h) = fit_rect_centered_f32(bounds, cw as f32, ch as f32, allow_upscale);
     Rect {
         x: x.round() as i32,
         y: y.round() as i32,
@@ -4722,10 +5026,12 @@ fn save_disk_thumb(path: &Path, bg: (u8, u8, u8), thumb: &PixelBuf) {
     let Some(cp) = thumb_cache_path(path, bg) else {
         return;
     };
-    if cp.exists() {
+    // A truncated entry (crash, full disk) must be replaced, or it misses on every launch.
+    let size = 12 + thumb.pixels.len() * 4;
+    if std::fs::metadata(&cp).is_ok_and(|m| m.len() == size as u64) {
         return;
     }
-    let mut out = Vec::with_capacity(12 + thumb.pixels.len() * 4);
+    let mut out = Vec::with_capacity(size);
     out.extend_from_slice(b"SMVT");
     out.extend_from_slice(&thumb.width.to_le_bytes());
     out.extend_from_slice(&thumb.height.to_le_bytes());
@@ -5062,6 +5368,33 @@ impl Drop for StdinTemp {
     }
 }
 
+/// Drop does not run when Ctrl+C or a session shutdown kills the process.
+fn remove_on_signal(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    static TEMP: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
+    unsafe extern "C" {
+        fn signal(sig: c_int, handler: usize) -> usize;
+        fn raise(sig: c_int) -> c_int;
+        fn unlink(path: *const c_char) -> c_int;
+    }
+    // Only async-signal-safe calls here; then die from the same signal as before.
+    extern "C" fn on_signal(sig: c_int) {
+        unsafe {
+            unlink(TEMP.load(Ordering::Acquire));
+            signal(sig, 0);
+            raise(sig);
+        }
+    }
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    TEMP.store(path.into_raw(), Ordering::Release);
+    // SIGHUP, SIGINT, SIGTERM
+    for sig in [1, 2, 15] {
+        unsafe { signal(sig, on_signal as extern "C" fn(c_int) as usize) };
+    }
+}
+
 fn spool_image(dir: &Path, head: &[u8], mut rest: impl Read) -> std::io::Result<StdinTemp> {
     use std::os::unix::fs::OpenOptionsExt;
     let ext = if is_svg_file(Path::new(""), head) {
@@ -5128,11 +5461,14 @@ fn read_stdin_input(explicit: bool) -> StartupInput {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         return match spool_image(&tmp_dir, &buf, input) {
-            Ok(temp) => StartupInput::FileList {
-                dir: cwd,
-                files: vec![temp.0.clone()],
-                temp_file: Some(temp),
-            },
+            Ok(temp) => {
+                remove_on_signal(&temp.0);
+                StartupInput::FileList {
+                    dir: cwd,
+                    files: vec![temp.0.clone()],
+                    temp_file: Some(temp),
+                }
+            }
             Err(e) => {
                 eprintln!("simv: failed to store stdin image: {e}");
                 StartupInput::FileList {
@@ -5195,9 +5531,9 @@ simv - 轻量的 Wayland 原生看图工具
   ↓ → j / ↑ ← k          下一张 / 上一张
   y / Ctrl+C             复制当前图片到剪贴板
   s                      另存为
+  c                      复制当前文件路径
   e                      用 sima 打开标注
-  1                      切换 1:1 原始大小 / 适应窗口
-  0 r                    重置缩放和位置
+  r                      重置缩放和位置
   b                      隐藏 / 显示侧边栏
   f                      切换全屏
   d Delete               将当前图片移至回收站（需确认）
@@ -5362,6 +5698,12 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn main() -> std::process::ExitCode {
+    // glibc raises its mmap threshold as pixel buffers are freed, and then keeps them in the heap.
+    // A fixed one gives each decoded image back to the system as soon as it is dropped.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    }
     let input = parse_startup_input();
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
@@ -5565,6 +5907,17 @@ mod tests {
             empty.close();
             assert_eq!(waiter.join().unwrap(), None);
         });
+    }
+
+    #[test]
+    fn corners_round_without_touching_edges() {
+        let mut buf = vec![1u32; 400];
+        let r = Rect { x: 0, y: 0, w: 20, h: 20 };
+        round_corners(&mut buf, 20, 20, r, 6.0, 0);
+        assert_eq!((buf[0], buf[19], buf[380], buf[399]), (0, 0, 0, 0));
+        assert_eq!((buf[10], buf[200], buf[210]), (1, 1, 1));
+        // Clipped rectangles must stay in bounds.
+        round_corners(&mut buf, 20, 20, Rect { x: -4, y: 15, w: 30, h: 12 }, 6.0, 0);
     }
 
     #[test]
