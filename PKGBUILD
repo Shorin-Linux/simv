@@ -9,6 +9,8 @@ depends=('wayland' 'libxkbcommon')
 optdepends=('libjpeg-turbo: fast JPEG decoding'
             'libwebp: fast WebP decoding'
             'librsvg: SVG support'
+            'zenity: choose where to save an image'
+            'kdialog: choose where to save an image, instead of zenity'
             'imagemagick: TIFF, TGA, DDS, HDR, EXR, farbfeld, AVIF, HEIC, JXL, RAW and PSD support')
 makedepends=('cargo')
 options=('!lto' '!debug')

@@ -823,10 +823,13 @@ struct ThumbResp {
     image: Option<PixelBuf>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum UserEvent {
     WorkerReady,
     ClipboardDone(&'static str),
+    /// The save dialog closed; `None` when it was cancelled.
+    SaveChosen(Option<PathBuf>),
+    SaveDone(String),
 }
 
 /// LIFO / priority work queue so visible thumbnails and the currently selected image
@@ -1420,6 +1423,7 @@ struct DeleteDialogLayout {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
     CopyImage,
+    SaveAs,
     CopyPath,
     OpenSima,
     ToggleActualSize,
@@ -1509,6 +1513,8 @@ struct SimvApp {
     toast: Option<(String, Instant)>,
     proxy: EventLoopProxy<UserEvent>,
     clipboard_busy: bool,
+    save_dialog: Option<(std::process::Child, PathBuf)>,
+    saving: Option<thread::JoinHandle<()>>,
 
     full_queue: Arc<WorkQueue<FullReq>>,
     full_rx: Receiver<FullResp>,
@@ -1643,6 +1649,8 @@ impl SimvApp {
             toast: None,
             proxy,
             clipboard_busy: false,
+            save_dialog: None,
+            saving: None,
             full_queue,
             full_rx,
             thumb_queue,
@@ -2043,6 +2051,63 @@ impl SimvApp {
         });
     }
 
+    fn save_current_as(&mut self) {
+        if self.save_dialog.is_some() || self.saving.is_some() {
+            return;
+        }
+        let Some(path) = self.current_path() else {
+            return;
+        };
+        // Images from stdin sit in the runtime directory under a made-up name.
+        let suggested = if self.stdin_temp.as_ref().is_some_and(|t| t.0 == path) {
+            let dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            dir.join("图片").with_extension(image_extension(&path).unwrap_or_default())
+        } else {
+            std::path::absolute(&path).unwrap_or_else(|_| path.clone())
+        };
+        let mut child = match spawn_save_dialog(&suggested) {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.show_toast("另存为需要 zenity 或 kdialog");
+                return;
+            }
+            Err(_) => {
+                self.show_toast("打开保存窗口失败");
+                return;
+            }
+        };
+        let mut pipe = child.stdout.take().expect("piped stdout");
+        self.save_dialog = Some((child, path));
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let mut out = Vec::new();
+            let chosen = pipe.read_to_end(&mut out).is_ok().then(|| chosen_path(out)).flatten();
+            let _ = proxy.send_event(UserEvent::SaveChosen(chosen));
+        });
+    }
+
+    fn finish_save_dialog(&mut self, chosen: Option<PathBuf>) {
+        let Some((mut child, src)) = self.save_dialog.take() else {
+            return;
+        };
+        let accepted = child.wait().is_ok_and(|status| status.success());
+        let Some(dest) = chosen.filter(|_| accepted) else {
+            return;
+        };
+        let bg = self.theme.bg_canvas_rgb;
+        let proxy = self.proxy.clone();
+        self.saving = Some(thread::spawn(move || {
+            let message = match save_image_as(&src, &dest, bg) {
+                Ok(saved) => format!(
+                    "已保存为 {}",
+                    saved.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                Err(e) => format!("保存失败：{e}"),
+            };
+            let _ = proxy.send_event(UserEvent::SaveDone(message));
+        }));
+    }
+
     fn copy_current_path(&mut self) {
         let Some(path) = self.current_path() else {
             return;
@@ -2101,6 +2166,7 @@ impl SimvApp {
         }
         let entries = [
             Entry::Item(MenuAction::CopyImage, "复制图片", "y", false),
+            Entry::Item(MenuAction::SaveAs, "另存为", "s", false),
             Entry::Item(MenuAction::CopyPath, "复制文件路径", "", false),
             Entry::Item(MenuAction::OpenSima, "用 sima 标注", "e", false),
             Entry::Sep,
@@ -2194,6 +2260,7 @@ impl SimvApp {
         self.context_menu = None;
         match action {
             MenuAction::CopyImage => self.copy_current_image(),
+            MenuAction::SaveAs => self.save_current_as(),
             MenuAction::CopyPath => self.copy_current_path(),
             MenuAction::OpenSima => self.open_in_sima(),
             MenuAction::ToggleActualSize => self.toggle_actual_size(),
@@ -2915,6 +2982,11 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 self.clipboard_busy = false;
                 self.show_toast(message);
             }
+            UserEvent::SaveChosen(chosen) => self.finish_save_dialog(chosen),
+            UserEvent::SaveDone(message) => {
+                self.saving = None;
+                self.show_toast(message);
+            }
         }
     }
 
@@ -3261,6 +3333,10 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                     Key::Character(ref s) if s.eq_ignore_ascii_case("y") => {
                         self.context_menu = None;
                         self.copy_current_image();
+                    }
+                    Key::Character(ref s) if s.eq_ignore_ascii_case("s") => {
+                        self.context_menu = None;
+                        self.save_current_as();
                     }
                     Key::Character(ref s) if s.eq_ignore_ascii_case("e") => {
                         self.context_menu = None;
@@ -4738,6 +4814,144 @@ fn open_image_auto(
     })
 }
 
+fn spawn_save_dialog(suggested: &Path) -> std::io::Result<std::process::Child> {
+    let spawn = |cmd: &mut Command| {
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+    };
+    let mut filename = std::ffi::OsString::from("--filename=");
+    filename.push(suggested);
+    spawn(
+        Command::new("zenity")
+            .args(["--file-selection", "--save", "--title=另存为"])
+            .arg(filename),
+    )
+    .or_else(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => spawn(
+            Command::new("kdialog")
+                .args(["--title", "另存为", "--getsavefilename"])
+                .arg(suggested),
+        ),
+        _ => Err(e),
+    })
+}
+
+/// The dialog prints the chosen path followed by a newline.
+fn chosen_path(mut out: Vec<u8>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    if out.last() == Some(&b'\n') {
+        out.pop();
+    }
+    (!out.is_empty()).then(|| std::ffi::OsString::from_vec(out).into())
+}
+
+fn lower_extension(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "jpeg" | "jpe" | "jfif" => "jpg".to_owned(),
+        "tif" => "tiff".to_owned(),
+        _ => ext,
+    })
+}
+
+/// Extension for what the file really contains, or the one in its name for formats we can't sniff.
+fn image_extension(path: &Path) -> Option<String> {
+    let mut head = Vec::new();
+    File::open(path).ok()?.take(64).read_to_end(&mut head).ok()?;
+    let named = lower_extension(path);
+    match image::guess_format(&head) {
+        // Netpbm files have several extensions for one format.
+        Ok(image::ImageFormat::Pnm) => named.or_else(|| Some("pnm".to_owned())),
+        Ok(format) => format.extensions_str().first().map(|ext| (*ext).to_owned()),
+        Err(_) => named,
+    }
+}
+
+/// Copy `src` to `dest`, converting only when the extension asks for another format.
+fn save_image_as(src: &Path, dest: &Path, bg: (u8, u8, u8)) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    let src_ext = image_extension(src);
+    let mut dest = dest.to_path_buf();
+    if dest.extension().is_none()
+        && let Some(ext) = &src_ext
+    {
+        dest.set_extension(ext);
+        // The dialog only asked about overwriting the name without the extension.
+        if dest.symlink_metadata().is_ok() {
+            let name = dest.file_name().unwrap_or_default().to_string_lossy();
+            return Err(format!("{name} 已存在"));
+        }
+    }
+    // Write through a link instead of replacing it.
+    let target = dest.canonicalize().unwrap_or_else(|_| dest.clone());
+    let src_meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
+    if std::fs::metadata(&target)
+        .is_ok_and(|m| (m.dev(), m.ino()) == (src_meta.dev(), src_meta.ino()))
+    {
+        return Err("不能覆盖原图".to_owned());
+    }
+
+    let dest_ext = lower_extension(&dest);
+    let format = match dest_ext.as_deref() {
+        ext if ext == src_ext.as_deref() => None,
+        Some("png") => Some(image::ImageFormat::Png),
+        Some("jpg") => Some(image::ImageFormat::Jpeg),
+        Some("webp") => Some(image::ImageFormat::WebP),
+        Some("bmp") => Some(image::ImageFormat::Bmp),
+        Some(ext) => return Err(format!("不支持转换为 {ext} 格式")),
+        None => None,
+    };
+
+    let mut tmp_name = std::ffi::OsString::from(format!(".simv-{}-", std::process::id()));
+    tmp_name.push(target.file_name().ok_or("文件名无效")?);
+    let tmp = target.with_file_name(tmp_name);
+    let written = match format {
+        None => std::fs::copy(src, &tmp).map(drop).map_err(|e| e.to_string()),
+        Some(format) => convert_image(src, &tmp, format, bg),
+    };
+    written
+        .and_then(|()| std::fs::rename(&tmp, &target).map_err(|e| e.to_string()))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
+    Ok(dest)
+}
+
+fn convert_image(
+    src: &Path,
+    dest: &Path,
+    format: image::ImageFormat,
+    bg: (u8, u8, u8),
+) -> Result<(), String> {
+    let input = BufReader::new(File::open(src).map_err(|e| e.to_string())?);
+    let img = open_image_auto(src, input, bg, None)?;
+    let mut out = std::io::BufWriter::new(File::create(dest).map_err(|e| e.to_string())?);
+    if format == image::ImageFormat::Jpeg {
+        // JPEG has no transparency; put see-through pixels on white.
+        let mut rgba = img.to_rgba8();
+        for px in rgba.pixels_mut() {
+            let a = u32::from(px[3]);
+            for c in 0..3 {
+                px[c] = ((u32::from(px[c]) * a + 255 * (255 - a) + 127) / 255) as u8;
+            }
+        }
+        let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95)
+            .encode_image(&rgb)
+            .map_err(|e| e.to_string())?;
+    } else {
+        // The WebP and BMP encoders only take 8-bit pixels.
+        let img = if format == image::ImageFormat::Png {
+            img
+        } else if img.color().has_alpha() {
+            img.to_rgba8().into()
+        } else {
+            img.to_rgb8().into()
+        };
+        img.write_to(&mut out, format).map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
 fn is_svg_file(path: &Path, head: &[u8]) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str())
         && (ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
@@ -4810,6 +5024,14 @@ enum StartupInput {
 
 impl Drop for SimvApp {
     fn drop(&mut self) {
+        if let Some((mut child, _)) = self.save_dialog.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // Quitting right after choosing a file must not cut the write short.
+        if let Some(saving) = self.saving.take() {
+            let _ = saving.join();
+        }
         self.full_queue.close();
         self.thumb_queue.close();
     }
@@ -4956,6 +5178,7 @@ simv - 轻量的 Wayland 原生看图工具
 按键:
   ↓ → j / ↑ ← k          下一张 / 上一张
   y / Ctrl+C             复制当前图片到剪贴板
+  s                      另存为
   e                      用 sima 打开标注
   1                      切换 1:1 原始大小 / 适应窗口
   0 r                    重置缩放和位置
@@ -5155,6 +5378,56 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("simv-{label}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn save_as_copies_converts_and_never_touches_the_source() {
+        let dir = test_dir("save-as");
+        let src = dir.join("a.png");
+        let px = image::RgbaImage::from_pixel(3, 2, image::Rgba([200, 10, 20, 0]));
+        px.save(&src).unwrap();
+        let original = std::fs::read(&src).unwrap();
+        let save = |name: &str| save_image_as(&src, &dir.join(name), (0, 0, 0));
+
+        assert_eq!(std::fs::read(save("b.PNG").unwrap()).unwrap(), original);
+        assert_eq!(save("bare").unwrap(), dir.join("bare.png"));
+        assert!(save("bare").is_err(), "must not silently overwrite bare.png");
+        for (name, format) in [
+            ("c.jpeg", image::ImageFormat::Jpeg),
+            ("c.webp", image::ImageFormat::WebP),
+            ("c.bmp", image::ImageFormat::Bmp),
+        ] {
+            let bytes = std::fs::read(save(name).unwrap()).unwrap();
+            assert_eq!(image::guess_format(&bytes).unwrap(), format);
+            let img = image::load_from_memory(&bytes).unwrap();
+            assert_eq!((img.width(), img.height()), (3, 2));
+            if format == image::ImageFormat::Jpeg {
+                assert!(img.to_rgb8().pixels().all(|p| p.0.iter().all(|c| *c > 250)));
+            } else {
+                assert_eq!(img.to_rgba8().get_pixel(0, 0)[3], 0);
+            }
+        }
+
+        std::os::unix::fs::symlink(&src, dir.join("link.png")).unwrap();
+        std::fs::hard_link(&src, dir.join("hard.png")).unwrap();
+        for name in ["a.png", "link.png", "hard.png"] {
+            assert!(save(name).is_err());
+        }
+        assert!(save("c.avif").is_err());
+        assert!(save("missing/c.png").is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+        // A mislabelled file is converted to what the new name promises.
+        let wrong = dir.join("really-webp.png");
+        std::fs::copy(dir.join("c.webp"), &wrong).unwrap();
+        let fixed = save_image_as(&wrong, &dir.join("fixed.png"), (0, 0, 0)).unwrap();
+        assert!(std::fs::read(fixed).unwrap().starts_with(b"\x89PNG"));
+        assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with(".simv-")
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(chosen_path(b"/tmp/a b.png\n".to_vec()), Some("/tmp/a b.png".into()));
+        assert_eq!(chosen_path(b"\n".to_vec()), None);
     }
 
     #[test]
