@@ -4916,14 +4916,30 @@ fn save_image_as(src: &Path, dest: &Path, bg: (u8, u8, u8)) -> Result<PathBuf, S
     Ok(dest)
 }
 
+/// Decode with the EXIF rotation applied, since the converted file won't carry the tag.
+/// `None` for formats that need an external decoder.
+fn decode_upright(path: &Path) -> Option<image::DynamicImage> {
+    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(orientation);
+    Some(img)
+}
+
 fn convert_image(
     src: &Path,
     dest: &Path,
     format: image::ImageFormat,
     bg: (u8, u8, u8),
 ) -> Result<(), String> {
-    let input = BufReader::new(File::open(src).map_err(|e| e.to_string())?);
-    let img = open_image_auto(src, input, bg, None)?;
+    let img = match decode_upright(src) {
+        Some(img) => img,
+        None => {
+            let input = BufReader::new(File::open(src).map_err(|e| e.to_string())?);
+            open_image_auto(src, input, bg, None)?
+        }
+    };
     let mut out = std::io::BufWriter::new(File::create(dest).map_err(|e| e.to_string())?);
     if format == image::ImageFormat::Jpeg {
         // JPEG has no transparency; put see-through pixels on white.
@@ -5421,6 +5437,14 @@ mod tests {
         std::fs::copy(dir.join("c.webp"), &wrong).unwrap();
         let fixed = save_image_as(&wrong, &dir.join("fixed.png"), (0, 0, 0)).unwrap();
         assert!(std::fs::read(fixed).unwrap().starts_with(b"\x89PNG"));
+        // Rotation stored in EXIF is baked in, as the converted file has no such tag.
+        let photo = dir.join("photo.jpg");
+        let mut jpeg = image::codecs::jpeg::JpegEncoder::new(File::create(&photo).unwrap());
+        let exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        image::ImageEncoder::set_exif_metadata(&mut jpeg, exif.to_vec()).unwrap();
+        jpeg.encode_image(&image::RgbImage::new(3, 2)).unwrap();
+        let upright = save_image_as(&photo, &dir.join("photo.png"), (0, 0, 0)).unwrap();
+        assert_eq!(image::image_dimensions(upright).unwrap(), (2, 3));
         assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
             e.file_name().to_string_lossy().starts_with(".simv-")
         }));
