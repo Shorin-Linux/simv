@@ -1,7 +1,7 @@
 # Maintainer: shorin
 pkgname=simv
 pkgver=0.2.1
-pkgrel=4
+pkgrel=5
 pkgdesc="Ultra-lightweight, Wayland-native image viewer"
 arch=('x86_64')
 license=('MIT')
