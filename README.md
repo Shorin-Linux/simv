@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="simv.png" width="128" alt="simv logo">
+  <img src="simv.png" width="128" alt="看图 logo">
 </p>
 
-# simv
+# 看图
 
 由 Rust 编写的极简图片查看器，极速，秒开。
 
-![simv 截图](screenshot.png)
+![看图截图](screenshot.png)
 
 ## 许可证
 
