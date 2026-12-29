@@ -5,7 +5,7 @@ use softbuffer::{Context, Surface};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CString, OsStr, OsString, c_char, c_int, c_ulong, c_void};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -816,12 +816,20 @@ struct ThumbResp {
 }
 
 #[derive(Debug, Clone)]
+struct DirChange {
+    generation: u64,
+    modified: Vec<OsString>,
+    all_dirty: bool,
+}
+
+#[derive(Debug, Clone)]
 enum UserEvent {
     WorkerReady,
     ClipboardDone(&'static str),
     /// The save dialog closed; `None` when it was cancelled.
     SaveChosen(Option<PathBuf>),
     SaveDone(String),
+    DirChanged(DirChange),
 }
 
 /// LIFO / priority work queue so visible thumbnails and the currently selected image
@@ -1521,10 +1529,13 @@ struct SimvApp {
     theme_mtime: Option<SystemTime>,
 
     dir: PathBuf,
+    initial_file: Option<PathBuf>,
     files: Vec<PathBuf>,
     selected: Option<usize>,
     session: u64,
     stdin_temp: Option<StdinTemp>,
+    watch_gen: u64,
+    dir_watcher: Option<DirWatcher>,
 
     // Full-image LRU cache (instant 0ms switch for adjacent preloaded images)
     full_cache: HashMap<usize, Result<Arc<DecodedImage>, String>>,
@@ -1584,7 +1595,7 @@ impl SimvApp {
         let saved_state = load_state();
         let theme = Theme::load_gtk();
         let theme_mtime = gtk_css_mtime();
-        let (dir, files, selected, stdin_temp) = match input {
+        let (dir, initial_file, files, selected, stdin_temp, watch_dir) = match input {
             StartupInput::Target(target) => {
                 let (dir, initial_file) = resolve_target(target);
                 let files = scan_images(&dir, initial_file.as_deref());
@@ -1592,11 +1603,11 @@ impl SimvApp {
                     .as_ref()
                     .and_then(|f| files.iter().position(|p| p == f))
                     .or_else(|| if files.is_empty() { None } else { Some(0) });
-                (dir, files, selected, None)
+                (dir, initial_file, files, selected, None, true)
             }
             StartupInput::FileList { dir, files, temp_file } => {
                 let selected = if files.is_empty() { None } else { Some(0) };
-                (dir, files, selected, temp_file)
+                (dir, None, files, selected, temp_file, false)
             }
         };
 
@@ -1655,6 +1666,18 @@ impl SimvApp {
             });
         }
         prune_disk_thumbs_async();
+        let watch_gen = 1u64;
+        let dir_watcher = if watch_dir {
+            let p = proxy.clone();
+            DirWatcher::new(
+                dir.clone(),
+                initial_file.as_deref().and_then(Path::file_name).map(OsStr::to_os_string),
+                watch_gen,
+                move |change| p.send_event(UserEvent::DirChanged(change)).is_ok(),
+            )
+        } else {
+            None
+        };
 
         let mut app = Self {
             window: None,
@@ -1669,10 +1692,13 @@ impl SimvApp {
             theme,
             theme_mtime,
             dir,
+            initial_file,
             files,
             selected,
             session: 1,
             stdin_temp,
+            watch_gen,
+            dir_watcher,
             full_cache: HashMap::new(),
             full_order: VecDeque::new(),
             full_pending: HashSet::new(),
@@ -1760,7 +1786,9 @@ impl SimvApp {
         self.context_menu = None;
         let (dir, initial_file) = resolve_target(Some(target));
         self.dir = dir;
+        self.initial_file = initial_file.clone();
         self.files = scan_images(&self.dir, initial_file.as_deref());
+        self.start_or_update_watcher();
         self.session = self.session.wrapping_add(1);
         self.full_queue.clear();
         self.thumb_queue.clear();
@@ -1786,6 +1814,151 @@ impl SimvApp {
             self.ensure_selected_visible();
         }
         self.update_title();
+        self.request_redraw();
+    }
+
+    fn start_or_update_watcher(&mut self) {
+        self.watch_gen = self.watch_gen.wrapping_add(1);
+        let initial_name = self
+            .initial_file
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(OsStr::to_os_string);
+        if let Some(watcher) = &self.dir_watcher {
+            watcher.watch(self.dir.clone(), initial_name, self.watch_gen);
+        } else {
+            let p = self.proxy.clone();
+            self.dir_watcher = DirWatcher::new(
+                self.dir.clone(),
+                initial_name,
+                self.watch_gen,
+                move |change| p.send_event(UserEvent::DirChanged(change)).is_ok(),
+            );
+        }
+    }
+
+    fn sync_dir(&mut self, change: DirChange) {
+        if self.dir_watcher.is_none() || change.generation != self.watch_gen {
+            return;
+        }
+        let new_files = scan_images(&self.dir, self.initial_file.as_deref());
+        let new_index_by_path: HashMap<&PathBuf, usize> = new_files
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p, i))
+            .collect();
+
+        let mut modified_new: HashSet<usize> = HashSet::new();
+        if change.all_dirty {
+            modified_new.extend(0..new_files.len());
+        } else {
+            for name in &change.modified {
+                let path = self.dir.join(name);
+                if let Some(&idx) = new_index_by_path.get(&path) {
+                    modified_new.insert(idx);
+                }
+            }
+        }
+
+        let list_changed = new_files != self.files;
+        if !list_changed && modified_new.is_empty() {
+            return;
+        }
+
+        let old_selected = self.selected;
+        let old_selected_path = old_selected.and_then(|i| self.files.get(i).cloned());
+        let index_map: Vec<Option<usize>> = self
+            .files
+            .iter()
+            .map(|p| {
+                new_index_by_path
+                    .get(p)
+                    .copied()
+                    .filter(|new_idx| !modified_new.contains(new_idx))
+            })
+            .collect();
+
+        let new_selected_same = old_selected_path
+            .as_ref()
+            .and_then(|p| new_index_by_path.get(p).copied());
+
+        if let Some(dlg) = &mut self.delete_confirm {
+            if let Some(&new_idx) = new_index_by_path.get(&dlg.path) {
+                dlg.index = new_idx;
+            } else {
+                self.delete_confirm = None;
+            }
+        }
+
+        self.files = new_files;
+        self.session = self.session.wrapping_add(1);
+        self.full_queue.clear();
+        self.thumb_queue.clear();
+        self.full_pending.clear();
+        self.thumb_pending.clear();
+
+        remap_map_by_indices(&mut self.full_cache, &index_map);
+        remap_deque_by_indices(&mut self.full_order, &index_map);
+        remap_map_by_indices(&mut self.thumbs, &index_map);
+        remap_deque_by_indices(&mut self.thumb_order, &index_map);
+        self.sidebar_gen = self.sidebar_gen.wrapping_add(1);
+
+        match (old_selected, new_selected_same) {
+            (Some(old_idx), Some(new_idx)) => {
+                self.selected = Some(new_idx);
+                if new_idx != old_idx {
+                    let delta = (new_idx as isize - old_idx as isize) as f32
+                        * self.item_stride_px() as f32;
+                    self.scroll_y = (self.scroll_y + delta).clamp(0.0, self.max_scroll());
+                } else {
+                    self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+                }
+                if modified_new.contains(&new_idx) {
+                    if self.current_img.is_none() {
+                        self.zoom = 1.0;
+                        self.pan_x = 0.0;
+                        self.pan_y = 0.0;
+                    }
+                    self.loading = true;
+                    self.load_error = None;
+                    self.enqueue_full(new_idx, true);
+                } else if self.loading {
+                    self.enqueue_full(new_idx, true);
+                } else {
+                    self.preload_neighbors(new_idx);
+                }
+            }
+            (Some(old_idx), None) => {
+                self.current_img = None;
+                self.reset_animation();
+                if self.files.is_empty() {
+                    self.selected = None;
+                    self.load_error = None;
+                    self.loading = false;
+                    self.zoom = 1.0;
+                    self.pan_x = 0.0;
+                    self.pan_y = 0.0;
+                    self.scroll_y = 0.0;
+                } else {
+                    let next_idx = old_idx.min(self.files.len() - 1);
+                    self.selected = Some(next_idx);
+                    self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
+                    self.activate_image(next_idx);
+                    self.ensure_selected_visible();
+                }
+            }
+            (None, _) => {
+                if !self.files.is_empty() {
+                    self.selected = Some(0);
+                    self.scroll_y = 0.0;
+                    self.activate_image(0);
+                    self.ensure_selected_visible();
+                }
+            }
+        }
+
+        self.update_title();
+        self.sync_cursor();
         self.request_redraw();
     }
 
@@ -2549,6 +2722,9 @@ impl SimvApp {
         };
 
         self.files.remove(idx);
+        if self.initial_file.as_ref() == Some(&dlg.path) {
+            self.initial_file = None;
+        }
         self.session = self.session.wrapping_add(1);
         self.full_queue.clear();
         self.thumb_queue.clear();
@@ -3199,6 +3375,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 self.saving = None;
                 self.show_toast(message);
             }
+            UserEvent::DirChanged(change) => self.sync_dir(change),
         }
     }
 
@@ -4021,6 +4198,351 @@ fn remap_deque_after_remove(deque: &mut VecDeque<usize>, removed: usize) {
         } else if k > removed {
             deque.push_back(k - 1);
         }
+    }
+}
+
+fn remap_map_by_indices<V>(map: &mut HashMap<usize, V>, index_map: &[Option<usize>]) {
+    let old = std::mem::take(map);
+    for (k, v) in old {
+        if let Some(Some(new_k)) = index_map.get(k) {
+            map.insert(*new_k, v);
+        }
+    }
+}
+
+fn remap_deque_by_indices(deque: &mut VecDeque<usize>, index_map: &[Option<usize>]) {
+    let old = std::mem::take(deque);
+    for k in old {
+        if let Some(Some(new_k)) = index_map.get(k) {
+            deque.push_back(*new_k);
+        }
+    }
+}
+
+const DIR_WATCH_DEBOUNCE: Duration = Duration::from_millis(80);
+const DIR_WATCH_MAX_DELAY: Duration = Duration::from_millis(250);
+
+const IN_CLOEXEC: c_int = 0o2000000;
+const IN_NONBLOCK: c_int = 0o4000;
+const EFD_CLOEXEC: c_int = 0o2000000;
+const EFD_NONBLOCK: c_int = 0o4000;
+const POLLIN: i16 = 0x0001;
+
+const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+const IN_MOVED_FROM: u32 = 0x0000_0040;
+const IN_MOVED_TO: u32 = 0x0000_0080;
+const IN_CREATE: u32 = 0x0000_0100;
+const IN_DELETE: u32 = 0x0000_0200;
+const IN_DELETE_SELF: u32 = 0x0000_0400;
+const IN_MOVE_SELF: u32 = 0x0000_0800;
+const IN_Q_OVERFLOW: u32 = 0x0000_4000;
+const IN_IGNORED: u32 = 0x0000_8000;
+const IN_ONLYDIR: u32 = 0x0100_0000;
+const IN_ISDIR: u32 = 0x4000_0000;
+const DIR_WATCH_MASK: u32 = IN_CLOSE_WRITE
+    | IN_MOVED_TO
+    | IN_MOVED_FROM
+    | IN_CREATE
+    | IN_DELETE
+    | IN_DELETE_SELF
+    | IN_MOVE_SELF
+    | IN_ONLYDIR;
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InotifyEvent {
+    wd: c_int,
+    mask: u32,
+    cookie: u32,
+    len: u32,
+}
+
+unsafe extern "C" {
+    fn inotify_init1(flags: c_int) -> c_int;
+    fn inotify_add_watch(fd: c_int, pathname: *const c_char, mask: u32) -> c_int;
+    fn inotify_rm_watch(fd: c_int, wd: c_int) -> c_int;
+    fn eventfd(initval: u32, flags: c_int) -> c_int;
+    fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+}
+
+enum WatcherCmd {
+    Watch {
+        dir: PathBuf,
+        initial_name: Option<OsString>,
+        generation: u64,
+    },
+    Stop,
+}
+
+struct PendingDirChange {
+    first_at: Instant,
+    last_at: Instant,
+    modified: HashSet<OsString>,
+    all_dirty: bool,
+}
+
+struct DirWatcher {
+    cmd: Arc<Mutex<Option<WatcherCmd>>>,
+    wake_fd: c_int,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+fn is_watchable_name(name: &OsStr, initial_name: Option<&OsStr>) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    if name.as_bytes().starts_with(b".simv-") {
+        return false;
+    }
+    is_supported_image(Path::new(name)) || initial_name == Some(name)
+}
+
+fn add_dir_watch(inotify_fd: c_int, dir: &Path) -> c_int {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+        return -1;
+    };
+    unsafe { inotify_add_watch(inotify_fd, cpath.as_ptr(), DIR_WATCH_MASK) }
+}
+
+fn drain_fd(fd: c_int) {
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if n <= 0 {
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+fn signal_eventfd(fd: c_int) {
+    let val: u64 = 1;
+    let _ = unsafe { write(fd, &val as *const u64 as *const c_void, std::mem::size_of::<u64>()) };
+}
+
+impl DirWatcher {
+    fn new<F>(
+        dir: PathBuf,
+        initial_name: Option<OsString>,
+        generation: u64,
+        mut on_change: F,
+    ) -> Option<Self>
+    where
+        F: FnMut(DirChange) -> bool + Send + 'static,
+    {
+        let wake_fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        if wake_fd < 0 {
+            return None;
+        }
+        let inotify_fd = unsafe { inotify_init1(IN_CLOEXEC | IN_NONBLOCK) };
+        if inotify_fd < 0 {
+            unsafe { close(wake_fd) };
+            return None;
+        }
+        let cmd = Arc::new(Mutex::new(None::<WatcherCmd>));
+        let cmd_thread = cmd.clone();
+        let mut wd = add_dir_watch(inotify_fd, &dir);
+        let thread = thread::spawn(move || {
+            use std::os::unix::ffi::OsStrExt;
+            let mut cur_gen = generation;
+            let mut cur_initial = initial_name;
+            let mut pending: Option<PendingDirChange> = None;
+            let mut buf = [0u32; 1024];
+            let hdr_size = std::mem::size_of::<InotifyEvent>();
+
+            loop {
+                let timeout_ms = if let Some(p) = &pending {
+                    let deadline = (p.last_at + DIR_WATCH_DEBOUNCE)
+                        .min(p.first_at + DIR_WATCH_MAX_DELAY);
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let p = pending.take().unwrap();
+                        let change = DirChange {
+                            generation: cur_gen,
+                            modified: p.modified.into_iter().collect(),
+                            all_dirty: p.all_dirty,
+                        };
+                        if !on_change(change) {
+                            break;
+                        }
+                        continue;
+                    }
+                    deadline
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(1, i32::MAX as u128) as c_int
+                } else {
+                    -1
+                };
+
+                let mut fds = [
+                    PollFd { fd: wake_fd, events: POLLIN, revents: 0 },
+                    PollFd { fd: inotify_fd, events: POLLIN, revents: 0 },
+                ];
+                let rc = unsafe { poll(fds.as_mut_ptr(), 2, timeout_ms) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+
+                if fds[0].revents & POLLIN != 0 {
+                    drain_fd(wake_fd);
+                    let next_cmd = cmd_thread.lock().unwrap().take();
+                    match next_cmd {
+                        Some(WatcherCmd::Stop) => break,
+                        Some(WatcherCmd::Watch { dir, initial_name, generation }) => {
+                            if wd >= 0 {
+                                unsafe { inotify_rm_watch(inotify_fd, wd) };
+                            }
+                            drain_fd(inotify_fd);
+                            pending = None;
+                            cur_gen = generation;
+                            cur_initial = initial_name;
+                            wd = add_dir_watch(inotify_fd, &dir);
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
+
+                if fds[1].revents & POLLIN != 0 {
+                    let now = Instant::now();
+                    loop {
+                        let n = unsafe {
+                            read(
+                                inotify_fd,
+                                buf.as_mut_ptr() as *mut c_void,
+                                std::mem::size_of_val(&buf),
+                            )
+                        };
+                        if n < 0 {
+                            let kind = std::io::Error::last_os_error().kind();
+                            if kind == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break;
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(buf.as_ptr() as *const u8, n as usize)
+                        };
+                        let mut off = 0usize;
+                        while off + hdr_size <= bytes.len() {
+                            let ev = unsafe {
+                                std::ptr::read_unaligned(
+                                    bytes.as_ptr().add(off) as *const InotifyEvent
+                                )
+                            };
+                            let ev_size = hdr_size.saturating_add(ev.len as usize);
+                            if ev_size > bytes.len() - off {
+                                break;
+                            }
+                            let name = if ev.len > 0 {
+                                let raw = &bytes[off + hdr_size..off + ev_size];
+                                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                                (end > 0).then(|| OsStr::from_bytes(&raw[..end]))
+                            } else {
+                                None
+                            };
+                            off += ev_size;
+
+                            if ev.mask & IN_Q_OVERFLOW != 0 {
+                                let p = pending.get_or_insert_with(|| PendingDirChange {
+                                    first_at: now,
+                                    last_at: now,
+                                    modified: HashSet::new(),
+                                    all_dirty: false,
+                                });
+                                p.last_at = now;
+                                p.all_dirty = true;
+                                continue;
+                            }
+                            if wd < 0 || ev.wd != wd {
+                                continue;
+                            }
+                            if ev.mask & (IN_DELETE_SELF | IN_MOVE_SELF) != 0 {
+                                if ev.mask & IN_MOVE_SELF != 0 {
+                                    unsafe { inotify_rm_watch(inotify_fd, wd) };
+                                }
+                                wd = -1;
+                                let p = pending.get_or_insert_with(|| PendingDirChange {
+                                    first_at: now,
+                                    last_at: now,
+                                    modified: HashSet::new(),
+                                    all_dirty: false,
+                                });
+                                p.last_at = now;
+                                p.all_dirty = true;
+                                continue;
+                            }
+                            if ev.mask & IN_IGNORED != 0 {
+                                wd = -1;
+                                continue;
+                            }
+                            if ev.mask & IN_ISDIR != 0 {
+                                continue;
+                            }
+                            if let Some(name) = name
+                                && is_watchable_name(name, cur_initial.as_deref())
+                            {
+                                let p = pending.get_or_insert_with(|| PendingDirChange {
+                                    first_at: now,
+                                    last_at: now,
+                                    modified: HashSet::new(),
+                                    all_dirty: false,
+                                });
+                                p.last_at = now;
+                                if ev.mask & (IN_CLOSE_WRITE | IN_MOVED_TO) != 0 {
+                                    p.modified.insert(name.to_os_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            unsafe { close(inotify_fd) };
+        });
+        Some(Self {
+            cmd,
+            wake_fd,
+            thread: Some(thread),
+        })
+    }
+
+    fn watch(&self, dir: PathBuf, initial_name: Option<OsString>, generation: u64) {
+        *self.cmd.lock().unwrap() = Some(WatcherCmd::Watch {
+            dir,
+            initial_name,
+            generation,
+        });
+        signal_eventfd(self.wake_fd);
+    }
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        *self.cmd.lock().unwrap() = Some(WatcherCmd::Stop);
+        signal_eventfd(self.wake_fd);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        unsafe { close(self.wake_fd) };
     }
 }
 
@@ -5346,6 +5868,7 @@ enum StartupInput {
 
 impl Drop for SimvApp {
     fn drop(&mut self) {
+        self.dir_watcher = None;
         if let Some((mut child, _)) = self.save_dialog.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -6042,5 +6565,88 @@ mod tests {
             "/home/shorin/my%20pic.png"
         );
         assert_eq!(format_trash_timestamp(0), "1970-01-01T00:00:00");
+    }
+
+    #[test]
+    fn remap_by_indices_moves_unchanged_and_drops_removed_or_modified() {
+        let mut map = HashMap::from([(0, "a"), (1, "b"), (2, "c"), (3, "d")]);
+        // 0 -> 1 (shifted by insert at 0), 1 -> None (modified), 2 -> 3, 3 -> None (removed)
+        let index_map = [Some(1), None, Some(3), None];
+        remap_map_by_indices(&mut map, &index_map);
+        assert_eq!(map.get(&1), Some(&"a"));
+        assert_eq!(map.get(&3), Some(&"c"));
+        assert_eq!(map.len(), 2);
+
+        let mut order = VecDeque::from([3, 0, 1, 2]);
+        remap_deque_by_indices(&mut order, &index_map);
+        assert_eq!(order, VecDeque::from([1, 3]));
+    }
+
+    #[test]
+    fn watchable_name_filters_temp_and_non_images() {
+        assert!(is_watchable_name(OsStr::new("photo.png"), None));
+        assert!(is_watchable_name(OsStr::new("PHOTO.WEBP"), None));
+        assert!(!is_watchable_name(OsStr::new("notes.txt"), None));
+        assert!(!is_watchable_name(OsStr::new(".simv-123-0"), None));
+        assert!(!is_watchable_name(OsStr::new(".simv-123-0.png"), None));
+        assert!(is_watchable_name(OsStr::new("alias"), Some(OsStr::new("alias"))));
+        assert!(!is_watchable_name(OsStr::new("other"), Some(OsStr::new("alias"))));
+    }
+
+    #[test]
+    fn dir_watcher_detects_create_rename_modify_delete_and_ignores_non_images() {
+        let dir = test_dir("watcher");
+        let (tx, rx) = mpsc::channel::<DirChange>();
+        let watcher = DirWatcher::new(dir.clone(), None, 1, move |c| tx.send(c).is_ok()).unwrap();
+
+        // Non-image files must not trigger events.
+        std::fs::write(dir.join("notes.txt"), b"hello").unwrap();
+        std::fs::write(dir.join(".simv-999-0.png"), b"tmp").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+
+        // Creating a PNG triggers a debounced event with modified containing the file.
+        let p1 = dir.join("a.png");
+        std::fs::write(&p1, b"v1").unwrap();
+        let ev = rx.recv_timeout(Duration::from_secs(2)).expect("expected create event");
+        assert_eq!(ev.generation, 1);
+        assert!(!ev.all_dirty);
+        assert!(ev.modified.contains(&OsString::from("a.png")));
+
+        // Atomic rename from non-image temp into .jpg triggers IN_MOVED_TO.
+        let tmp = dir.join("download.part");
+        let p2 = dir.join("b.jpg");
+        std::fs::write(&tmp, b"jpg").unwrap();
+        std::fs::rename(&tmp, &p2).unwrap();
+        let ev = rx.recv_timeout(Duration::from_secs(2)).expect("expected rename event");
+        assert!(ev.modified.contains(&OsString::from("b.jpg")));
+
+        // Overwriting an existing PNG triggers IN_CLOSE_WRITE with modified.
+        std::fs::write(&p1, b"v2").unwrap();
+        let ev = rx.recv_timeout(Duration::from_secs(2)).expect("expected modify event");
+        assert!(ev.modified.contains(&OsString::from("a.png")));
+
+        // Deleting a PNG triggers an event.
+        std::fs::remove_file(&p2).unwrap();
+        let ev = rx.recv_timeout(Duration::from_secs(2)).expect("expected delete event");
+        assert_eq!(ev.generation, 1);
+
+        // Switching watched directory updates generation and watches the new directory.
+        let dir2 = test_dir("watcher2");
+        watcher.watch(dir2.clone(), None, 2);
+        // Give watcher thread a brief moment to apply Watch command.
+        thread::sleep(Duration::from_millis(30));
+        std::fs::write(dir2.join("c.webp"), b"webp").unwrap();
+        let ev = rx.recv_timeout(Duration::from_secs(2)).expect("expected dir2 event");
+        assert_eq!(ev.generation, 2);
+        assert!(ev.modified.contains(&OsString::from("c.webp")));
+
+        // Deleting the watched directory emits an event without panicking or spinning.
+        std::fs::remove_dir_all(&dir2).unwrap();
+        let ev = rx.recv_timeout(Duration::from_secs(2)).expect("expected delete_self event");
+        assert_eq!(ev.generation, 2);
+        assert!(ev.all_dirty);
+
+        drop(watcher);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
