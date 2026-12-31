@@ -45,6 +45,9 @@ const PRELOAD_MAX_BYTES: usize = FULL_CACHE_BYTES / 3;
 /// Byte budget for decoded frames of a single animated image (prevents OOM on huge animations).
 const MAX_ANIM_BYTES: usize = 192 << 20;
 const ITEM_PADDING: i32 = 8;
+/// The scroll bar can be grabbed from here to BAR_GAP, both measured from the sidebar's right edge.
+const BAR_STRIP: f32 = 12.0;
+const BAR_GAP: f32 = 1.0;
 const ITEM_GAP: i32 = 6;
 const THUMB_H: i32 = 96;
 const LABEL_H: i32 = 22;
@@ -95,6 +98,7 @@ struct Theme {
     border_err: u32,
     bg_thumb_empty: u32,
     scrollbar: u32,
+    scrollbar_hover: u32,
     text_normal: (u8, u8, u8),
     text_sel: (u8, u8, u8),
     text_muted: (u8, u8, u8),
@@ -124,6 +128,7 @@ impl Default for Theme {
             border_err: rgb(255, 138, 128),
             bg_thumb_empty: rgb(33, 33, 38),
             scrollbar: rgb(73, 73, 78),
+            scrollbar_hover: rgb(118, 118, 125),
             text_normal: (198, 198, 208),
             text_sel: (242, 246, 255),
             text_muted: (138, 138, 148),
@@ -371,6 +376,7 @@ impl Theme {
         let bg_card_sel_rgb = mix_rgb(bg_sidebar_rgb, accent, 0.22);
         let bg_thumb_empty_rgb = mix_rgb(bg_sidebar_rgb, text_normal, 0.05);
         let scrollbar_rgb = mix_rgb(bg_sidebar_rgb, text_normal, 0.28);
+        let scrollbar_hover_rgb = mix_rgb(bg_sidebar_rgb, text_normal, 0.54);
         let text_muted = mix_rgb(text_normal, bg_canvas_rgb, 0.40);
         let bg_dialog_rgb = get(&[
             "dialog_bg_color",
@@ -421,6 +427,7 @@ impl Theme {
             border_err: rgb_t(text_err),
             bg_thumb_empty: rgb_t(bg_thumb_empty_rgb),
             scrollbar: rgb_t(scrollbar_rgb),
+            scrollbar_hover: rgb_t(scrollbar_hover_rgb),
             text_normal,
             text_sel,
             text_muted,
@@ -1561,6 +1568,8 @@ struct SimvApp {
     cursor_icon: Cell<CursorIcon>,
     dragging_canvas: bool,
     dragging_divider: bool,
+    /// Where on the scroll bar's handle the pointer holds it, from the handle's top.
+    dragging_bar: Option<f32>,
     last_drag_x: f32,
     last_drag_y: f32,
     last_click_time: Option<Instant>,
@@ -1571,7 +1580,7 @@ struct SimvApp {
     thumb_order: VecDeque<usize>,
     thumb_pending: HashSet<usize>,
     sidebar_buf: Vec<u32>,
-    sidebar_key: (i32, i32, i32, Option<usize>, Option<usize>, u64),
+    sidebar_key: (i32, i32, i32, Option<usize>, Option<usize>, bool, u64),
     sidebar_gen: u64,
 
     fonts: FontCache,
@@ -1717,6 +1726,7 @@ impl SimvApp {
             cursor_icon: Cell::new(CursorIcon::Default),
             dragging_canvas: false,
             dragging_divider: false,
+            dragging_bar: None,
             last_drag_x: 0.0,
             last_drag_y: 0.0,
             last_click_time: None,
@@ -1725,7 +1735,7 @@ impl SimvApp {
             thumb_order: VecDeque::new(),
             thumb_pending: HashSet::new(),
             sidebar_buf: Vec::new(),
-            sidebar_key: (0, 0, 0, None, None, u64::MAX),
+            sidebar_key: (0, 0, 0, None, None, false, u64::MAX),
             sidebar_gen: 0,
             fonts: FontCache::new(),
             delete_confirm: None,
@@ -1764,6 +1774,26 @@ impl SimvApp {
         let pad = ((ITEM_PADDING * 2) as f64 * self.scale_factor) as f32;
         let content_h = (self.files.len() as f32) * (self.item_stride_px() as f32) + pad;
         (content_h - self.win_h as f32).max(0.0)
+    }
+
+    /// The strip at the sidebar's right edge where the scroll bar can be grabbed.
+    fn on_scroll_bar(&self, px: f32) -> bool {
+        let (sb_w, scale) = (self.sidebar_px() as f32, self.scale_factor as f32);
+        self.max_scroll() > 0.0 && px >= sb_w - BAR_STRIP * scale && px < sb_w - BAR_GAP * scale
+    }
+
+    /// Where the sidebar's width can be dragged. It keeps off the scroll bar when there is one.
+    fn on_divider(&self, px: f32) -> bool {
+        let (sb_w, scale) = (self.sidebar_px() as f32, self.scale_factor as f32);
+        let inside = if self.max_scroll() > 0.0 { BAR_GAP } else { 4.0 };
+        sb_w > 0.0 && px >= sb_w - inside * scale && px <= sb_w + 4.0 * scale
+    }
+
+    fn drag_scroll_bar(&mut self, grab: f32) {
+        let top = self.cursor_y - grab;
+        self.scroll_y =
+            scroll_at_handle(top, self.max_scroll(), self.win_h as f32, self.scale_factor as f32);
+        self.request_redraw();
     }
 
     fn ensure_selected_visible(&mut self) {
@@ -2191,13 +2221,17 @@ impl SimvApp {
             } else {
                 CursorIcon::Default
             }
+        } else if self.dragging_bar.is_some() {
+            CursorIcon::Default
         } else if self.dragging_divider {
             CursorIcon::EwResize
         } else if self.dragging_canvas {
             CursorIcon::Grabbing
         } else {
             let sb_w = self.sidebar_px() as f32;
-            if sb_w > 0.0 && (self.cursor_x - sb_w).abs() <= 4.0 * self.scale_factor as f32 {
+            if self.on_scroll_bar(self.cursor_x) {
+                CursorIcon::Default
+            } else if self.on_divider(self.cursor_x) {
                 CursorIcon::EwResize
             } else if self.cursor_x > sb_w && self.current_img.is_some() {
                 CursorIcon::Grab
@@ -2247,6 +2281,7 @@ impl SimvApp {
         self.saved_state.show_sidebar = self.show_sidebar;
         save_state(&self.saved_state);
         self.dragging_divider = false;
+        self.dragging_bar = None;
         self.sidebar_gen = self.sidebar_gen.wrapping_add(1);
         self.request_redraw();
     }
@@ -2686,6 +2721,7 @@ impl SimvApp {
         self.context_menu = None;
         self.dragging_canvas = false;
         self.dragging_divider = false;
+        self.dragging_bar = None;
         self.delete_confirm = Some(DeleteConfirm {
             index: idx,
             path,
@@ -2767,7 +2803,10 @@ impl SimvApp {
         let bh = h as i32;
         let sb_w = self.sidebar_px().min(bw - 1).max(0);
         let scale = self.scale_factor as f32;
-        let hovered_idx = self.sidebar_item_at(self.cursor_x, self.cursor_y);
+        let on_bar = self.dragging_bar.is_some() || self.on_scroll_bar(self.cursor_x);
+        let hovered_idx = self
+            .sidebar_item_at(self.cursor_x, self.cursor_y)
+            .filter(|_| !on_bar);
         let delete_dialog = self.delete_confirm.clone().map(|dlg| {
             let layout = self.delete_dialog_layout();
             let hovered = self.delete_dialog_hover(self.cursor_x, self.cursor_y);
@@ -2879,6 +2918,7 @@ impl SimvApp {
                 self.scroll_y.round() as i32,
                 self.selected,
                 hovered_idx,
+                on_bar,
                 self.sidebar_gen,
             );
             let sb_len = (sb_w as usize) * (bh as usize);
@@ -2976,16 +3016,15 @@ impl SimvApp {
                     }
                 }
                 if max_scroll > 0.0 {
-                    let inset = 3.0 * scale;
-                    let track = bh as f32 - inset * 2.0;
-                    let len = (track * bh as f32 / (bh as f32 + max_scroll)).max(24.0 * scale);
+                    let (top, len) = scroll_handle(self.scroll_y, max_scroll, bh as f32, scale);
                     let bar = Rect {
                         x: sb_w - (5.0 * scale).round() as i32,
-                        y: (inset + (track - len) * (self.scroll_y / max_scroll)).round() as i32,
+                        y: top.round() as i32,
                         w: (3.0 * scale).round().max(2.0) as i32,
                         h: len.round() as i32,
                     };
-                    fill_rounded_rect(&mut self.sidebar_buf, sb_w, bh, bar, 2.0 * scale, theme.scrollbar);
+                    let color = if on_bar { theme.scrollbar_hover } else { theme.scrollbar };
+                    fill_rounded_rect(&mut self.sidebar_buf, sb_w, bh, bar, 2.0 * scale, color);
                 }
                 self.sidebar_key = key;
             }
@@ -3462,6 +3501,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                     self.context_menu_hover(self.cursor_x, self.cursor_y).is_some()
                 } else {
                     self.sidebar_item_at(self.cursor_x, self.cursor_y).is_some()
+                        || self.on_scroll_bar(self.cursor_x)
                 };
                 (self.cursor_x, self.cursor_y) = (-1.0, -1.0);
                 if lit {
@@ -3492,8 +3532,14 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                     return;
                 }
                 let prev_hover = self.sidebar_item_at(self.cursor_x, self.cursor_y);
+                let prev_on_bar = self.on_scroll_bar(self.cursor_x);
                 self.cursor_x = position.x as f32;
                 self.cursor_y = position.y as f32;
+
+                if let Some(grab) = self.dragging_bar {
+                    self.drag_scroll_bar(grab);
+                    return;
+                }
 
                 if self.dragging_divider {
                     let logical_w = (self.cursor_x as f64 / self.scale_factor).round() as u32;
@@ -3513,7 +3559,9 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 }
 
                 self.sync_cursor();
-                if self.sidebar_item_at(self.cursor_x, self.cursor_y) != prev_hover {
+                if self.sidebar_item_at(self.cursor_x, self.cursor_y) != prev_hover
+                    || self.on_scroll_bar(self.cursor_x) != prev_on_bar
+                {
                     self.request_redraw();
                 }
             }
@@ -3528,6 +3576,7 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 if let Some(idx) = self.sidebar_item_at(self.cursor_x, self.cursor_y) {
                     self.select(idx);
                 }
+                self.dragging_bar = None;
                 self.fonts.ensure_icons();
                 self.context_menu = Some(ContextMenu {
                     x: self.cursor_x,
@@ -3571,9 +3620,19 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                 let sb_w = self.sidebar_px() as f32;
                 match state {
                     ElementState::Pressed => {
-                        if sb_w > 0.0
-                            && (self.cursor_x - sb_w).abs() <= 4.0 * self.scale_factor as f32
-                        {
+                        if self.on_scroll_bar(self.cursor_x) {
+                            let (top, len) = scroll_handle(
+                                self.scroll_y,
+                                self.max_scroll(),
+                                self.win_h as f32,
+                                self.scale_factor as f32,
+                            );
+                            // Beside the handle, its middle comes to the pointer.
+                            let on = self.cursor_y - top;
+                            let grab = if (0.0..=len).contains(&on) { on } else { len / 2.0 };
+                            self.dragging_bar = Some(grab);
+                            self.drag_scroll_bar(grab);
+                        } else if self.on_divider(self.cursor_x) {
                             self.dragging_divider = true;
                         } else if self.cursor_x < sb_w {
                             if let Some(idx) = self.sidebar_item_at(self.cursor_x, self.cursor_y) {
@@ -3612,6 +3671,9 @@ impl ApplicationHandler<UserEvent> for SimvApp {
                         }
                         self.dragging_divider = false;
                         self.dragging_canvas = false;
+                        if self.dragging_bar.take().is_some() {
+                            self.request_redraw();
+                        }
                         self.sync_cursor();
                     }
                 }
@@ -6066,8 +6128,28 @@ simv - 轻量的 Wayland 原生看图工具
   右键                   打开快捷菜单
   滚轮                   缩放图片；在侧栏上滚动列表
   拖动 / 双击            移动图片 / 重置缩放和位置
+  拖动滚动条             快速滚动侧栏
   拖动分隔线             调整侧栏宽度
 ";
+
+/// The top and length of the sidebar's scroll bar handle.
+fn scroll_handle(scroll: f32, max_scroll: f32, view: f32, scale: f32) -> (f32, f32) {
+    let inset = 3.0 * scale;
+    let track = (view - inset * 2.0).max(0.0);
+    let len = (track * view / (view + max_scroll)).max(24.0 * scale).min(track);
+    let at = if max_scroll > 0.0 { scroll / max_scroll } else { 0.0 };
+    (inset + (track - len) * at, len)
+}
+
+/// The scroll position that puts the top of the handle at `top`.
+fn scroll_at_handle(top: f32, max_scroll: f32, view: f32, scale: f32) -> f32 {
+    let (start, len) = scroll_handle(0.0, max_scroll, view, scale);
+    let room = view - start * 2.0 - len;
+    if room <= 0.0 {
+        return 0.0;
+    }
+    ((top - start) / room).clamp(0.0, 1.0) * max_scroll
+}
 
 /// Handle `--help`, `--version` and `--`; anything else starting with `-` is an error.
 /// A lone `-` is left alone: it means stdin.
@@ -6317,6 +6399,24 @@ mod tests {
 
         assert_eq!(chosen_path(b"/tmp/a b.png\n".to_vec()), Some("/tmp/a b.png".into()));
         assert_eq!(chosen_path(b"\n".to_vec()), None);
+    }
+
+    #[test]
+    fn scroll_bar_handle_and_position_agree() {
+        for scale in [1.0, 1.5, 2.0] {
+            for max in [10.0, 900.0, 5_000_000.0] {
+                for part in [0.0, 0.3, 1.0] {
+                    let (top, len) = scroll_handle(max * part, max, 800.0, scale);
+                    assert!(top >= 0.0 && top + len <= 800.0);
+                    let back = scroll_at_handle(top, max, 800.0, scale);
+                    assert!((back - max * part).abs() <= max * 0.001);
+                }
+                assert_eq!(scroll_at_handle(-50.0, max, 800.0, scale), 0.0);
+                assert_eq!(scroll_at_handle(5000.0, max, 800.0, scale), max);
+            }
+        }
+        // A window too low for a handle that moves.
+        assert_eq!(scroll_at_handle(5.0, 900.0, 20.0, 1.0), 0.0);
     }
 
     #[test]
